@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -33,8 +34,6 @@ class MakhosOverlayService : AccessibilityService() {
     private val worker = Executors.newSingleThreadExecutor()
 
     private var isScanning = false
-
-    // null = ออโต้, true = ล็อกฝั่งส้ม, false = ล็อกฝั่งขาว
     private var forcedPlayerIsOrange: Boolean? = null
 
     private companion object {
@@ -82,15 +81,14 @@ class MakhosOverlayService : AccessibilityService() {
             y = 140
         }
         hintBadgeView = TextView(this).apply {
-            text = "Makhos Helper v2.4 (กดปุ่มสีเพื่อล็อกฝั่ง)"
+            text = "Makhos Helper v2.5 (เส้นซิกแซก)"
             textSize = 14f
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(220, 18, 18, 18))
-            setPadding(26, 12, 26, 12)
+            setBackgroundColor(Color.argb(225, 18, 18, 18))
+            setPadding(24, 12, 24, 12)
         }
         windowManager.addView(hintBadgeView, badgeParams)
 
-        // ปุ่มล็อกสีฝั่งเรา (อยู่เหนือปุ่มสแกน)
         val sideParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -119,7 +117,6 @@ class MakhosOverlayService : AccessibilityService() {
         }
         windowManager.addView(sideButtonView, sideParams)
 
-        // ปุ่มสแกน
         val btnParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -225,7 +222,6 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
 
-        // ถ้าผู้ใช้ล็อกสีไว้ ให้ใช้สีนั้นเลย 100% | ถ้าเป็นออโต้ให้เดาจากแถวล่าง
         val playerIsOrange = forcedPlayerIsOrange ?: run {
             var botOrange = 0
             var botWhite = 0
@@ -287,14 +283,20 @@ class MakhosOverlayService : AccessibilityService() {
             return
         }
 
-        val fromX = boardLeft + (bestMove.fromCol + 0.5f) * cell
-        val fromY = boardTop + (bestMove.fromRow + 0.5f) * cell
-        val toX = boardLeft + (bestMove.toCol + 0.5f) * cell
-        val toY = boardTop + (bestMove.toRow + 0.5f) * cell
-        val radius = cell * 0.43f
+        val movePath = if (bestMove.path.size >= 2) {
+            bestMove.path
+        } else {
+            listOf(bestMove.fromRow to bestMove.fromCol, bestMove.toRow to bestMove.toCol)
+        }
 
-        val fromSq = toGameIndySquare(bestMove.fromRow, bestMove.fromCol)
-        val toSq = toGameIndySquare(bestMove.toRow, bestMove.toCol)
+        val points = movePath.map { (r, c) ->
+            Pair(boardLeft + (c + 0.5f) * cell, boardTop + (r + 0.5f) * cell)
+        }
+        val radius = cell * 0.42f
+
+        val pathText = movePath.joinToString(" -> ") { (r, c) ->
+            toGameIndySquare(r, c).toString()
+        }
         val sideLabel = if (playerIsOrange) "ส้ม" else "ขาว"
         val status = when {
             bestMove.score >= 90000 -> "ชนะ 100%!"
@@ -303,11 +305,11 @@ class MakhosOverlayService : AccessibilityService() {
             bestMove.score <= -180 -> "เสียเปรียบ"
             else -> "สูสี"
         }
-        val text = "เรา:$sideLabel ฮ:$pKingCount/$oKingCount | $fromSq -> $toSq ($status ${bestMove.score})"
+        val text = "เรา:$sideLabel ฮ:$pKingCount/$oKingCount ($status ${bestMove.score})\n$pathText"
 
         mainHandler.post {
             hintBadgeView?.text = text
-            arrowOverlayView?.setMove(fromX, fromY, toX, toY, radius)
+            arrowOverlayView?.setPath(points, radius)
             isScanning = false
         }
     }
@@ -424,18 +426,14 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private class MoveArrowView(service: AccessibilityService) : View(service) {
-        private var hasMove = false
-        private var fx = 0f
-        private var fy = 0f
-        private var tx = 0f
-        private var ty = 0f
+        private var pathPoints: List<Pair<Float, Float>> = emptyList()
         private var radius = 40f
         private val screenLoc = IntArray(2)
 
         private val srcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#00FF66")
             style = Paint.Style.STROKE
-            strokeWidth = 10f
+            strokeWidth = 9f
         }
         private val dstPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(95, 0, 255, 102)
@@ -444,33 +442,66 @@ class MakhosOverlayService : AccessibilityService() {
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#FFE600")
             style = Paint.Style.STROKE
-            strokeWidth = 12f
+            strokeWidth = 10f
             strokeCap = Paint.Cap.ROUND
         }
+        private val stepCirclePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(220, 0, 150, 255)
+            style = Paint.Style.FILL
+        }
+        private val stepTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 30f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
 
-        fun setMove(fromX: Float, fromY: Float, toX: Float, toY: Float, r: Float) {
-            fx = fromX; fy = fromY; tx = toX; ty = toY; radius = r
-            hasMove = true
+        fun setPath(points: List<Pair<Float, Float>>, r: Float) {
+            pathPoints = points
+            radius = r
             invalidate()
         }
 
         fun clear() {
-            hasMove = false
+            pathPoints = emptyList()
             invalidate()
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (!hasMove) return
+            if (pathPoints.size < 2) return
+
             getLocationOnScreen(screenLoc)
-            val ox = -screenLoc[0].toFloat()
-            val oy = -screenLoc[1].toFloat()
             canvas.save()
-            canvas.translate(ox, oy)
-            canvas.drawCircle(fx, fy, radius, srcPaint)
-            canvas.drawCircle(tx, ty, radius, dstPaint)
-            canvas.drawCircle(tx, ty, radius, srcPaint)
-            canvas.drawLine(fx, fy, tx, ty, linePaint)
+            canvas.translate(-screenLoc[0].toFloat(), -screenLoc[1].toFloat())
+
+            // วาดเส้นซิกแซกทีละจังหวะตามเส้นทางจริง
+            for (i in 0 until pathPoints.size - 1) {
+                val (x1, y1) = pathPoints[i]
+                val (x2, y2) = pathPoints[i + 1]
+                canvas.drawLine(x1, y1, x2, y2, linePaint)
+            }
+
+            // จุดเริ่มต้น (วงกลมเขียวโปร่ง)
+            val (sx, sy) = pathPoints.first()
+            canvas.drawCircle(sx, sy, radius, srcPaint)
+
+            // จุดลงสุดท้าย (วงกลมเขียวทึบจาง)
+            val (ex, ey) = pathPoints.last()
+            canvas.drawCircle(ex, ey, radius, dstPaint)
+            canvas.drawCircle(ex, ey, radius, srcPaint)
+
+            // ถ้ามีกินหลายต่อ ให้วาดตัวเลขจังหวะ 1, 2, 3... ทุกจุดเลี้ยว
+            if (pathPoints.size > 2) {
+                val textOffset = (stepTextPaint.descent() + stepTextPaint.ascent()) / 2f
+                for (i in 1 until pathPoints.size) {
+                    val (px, py) = pathPoints[i]
+                    val dotR = if (i == pathPoints.lastIndex) 24f else 22f
+                    canvas.drawCircle(px, py, dotR, stepCirclePaint)
+                    canvas.drawText(i.toString(), px, py - textOffset, stepTextPaint)
+                }
+            }
+
             canvas.restore()
         }
     }
