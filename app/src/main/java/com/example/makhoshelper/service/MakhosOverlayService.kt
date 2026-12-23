@@ -313,11 +313,16 @@ class MakhosOverlayService : AccessibilityService() {
         val w = x1 - x0
         val h = y1 - y0
         if (w < 4 || h < 4) return 0
+        val ix0 = x0 + (w * 0.14f).toInt()
+        val ix1 = x1 - (w * 0.14f).toInt()
+        val iy0 = y0 + (h * 0.14f).toInt()
+        val iy1 = y1 - (h * 0.14f).toInt()
         var total = 0
         var white = 0
-        var dark = 0
-        var darkLeft = 0
-        var darkRight = 0
+        var innerTotal = 0
+        var innerDark = 0
+        var innerDarkLeft = 0
+        var innerDarkRight = 0
         var centerN = 0
         var centerSum = 0.0
         var centerSq = 0.0
@@ -330,9 +335,12 @@ class MakhosOverlayService : AccessibilityService() {
             val bl = Color.blue(color)
             total++
             if (abs(r - g) < 20 && bl > 120) white++
-            if (r < 75 && g < 75 && bl < 75) {
-                dark++
-                if (x < x0 + w / 2) darkLeft++ else darkRight++
+            if (x in ix0 until ix1 && y in iy0 until iy1) {
+                innerTotal++
+                if (r < 75 && g < 75 && bl < 75) {
+                    innerDark++
+                    if (x < x0 + w / 2) innerDarkLeft++ else innerDarkRight++
+                }
             }
             if (x in (x0 + w / 4)..(x0 + 3 * w / 4) &&
                 y in (y0 + h / 4)..(y0 + 3 * h / 4)
@@ -342,19 +350,19 @@ class MakhosOverlayService : AccessibilityService() {
                 centerSq += r.toDouble() * r
             }
         }
-        if (total < 2 || centerN == 0) return 0
-        val half = total / 2f
+        if (total < 2 || innerTotal < 2 || centerN == 0) return 0
+        val half = innerTotal / 2f
         val mean = centerSum / centerN
         val stdR = sqrt(maxOf(0.0, centerSq / centerN - mean * mean))
         val whitePct = white * 100f / total
-        val darkPct = dark * 100f / total
-        val darkLeftPct = darkLeft * 100f / half
-        val darkRightPct = darkRight * 100f / half
+        val darkPct = innerDark * 100f / innerTotal
+        val darkLeftPct = innerDarkLeft * 100f / half
+        val darkRightPct = innerDarkRight * 100f / half
 
         val whitePiece = whitePct > 15f
         val orange = !whitePiece && stdR > 42.0
         val whiteKing = whitePiece && (darkLeftPct > 17.5f || darkPct > 15.0f)
-        val orangeKing = orange && (darkPct > 5.5f || darkLeftPct - darkRightPct > 3.0f)
+        val orangeKing = orange && (darkPct > 8.5f || darkLeftPct - darkRightPct > 4.0f)
 
         return when {
             whiteKing -> MakhosEngine.O_KING
