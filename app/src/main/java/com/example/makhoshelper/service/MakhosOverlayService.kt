@@ -1,384 +1,512 @@
 package com.example.makhoshelper.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.widget.Button
 import android.widget.TextView
 import com.example.makhoshelper.engine.MakhosEngine
-import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.sqrt
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 class MakhosOverlayService : AccessibilityService() {
-
-    private lateinit var windowManager: WindowManager
-    private var arrowOverlayView: MoveArrowView? = null
-    private var hintBadgeView: TextView? = null
-    private var scanButtonView: Button? = null
-    private var sideButtonView: Button? = null
-
+    private lateinit var wm: WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainExecutor = Executor { command -> mainHandler.post(command) }
     private val worker = Executors.newSingleThreadExecutor()
+    private var arrowView: MoveArrowView? = null
+    private var badge: TextView? = null
+    private var scanButton: TextView? = null
+    private var colorButton: TextView? = null
+    private var scanParams: WindowManager.LayoutParams? = null
+    private var colorParams: WindowManager.LayoutParams? = null
 
-    private var isScanning = false
-    // null = ยังไม่เลือกสี (จะไม่ยอมสแกนเดามั่ว), true = ส้ม, false = ขาว
-    private var playerIsOrange: Boolean? = null
-
-    private companion object {
-        const val RAW_EMPTY = 0
-        const val RAW_WHITE_MAN = 1
-        const val RAW_ORANGE_MAN = 2
-        const val RAW_WHITE_KING = 3
-        const val RAW_ORANGE_KING = 4
-    }
+    private var playerOrange: Boolean? = null
+    private var scanning = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        setupOverlayViews()
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        createOverlays()
+        refreshBadge("พร้อมทำงาน · เลือกสีก่อนสแกน")
     }
 
-    private fun setupOverlayViews() {
-        val arrowParams = WindowManager.LayoutParams(
+    private fun createOverlays() {
+        val boardParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= 28) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        arrowOverlayView = MoveArrowView(this)
-        windowManager.addView(arrowOverlayView, arrowParams)
+        arrowView = MoveArrowView()
+        wm.addView(arrowView, boardParams)
 
         val badgeParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 140
+            y = dp(42)
         }
-        hintBadgeView = TextView(this).apply {
-            text = "กดปุ่มสีแดงเพื่อเลือกสี (ส้ม/ขาว) ก่อน"
-            textSize = 14f
+        badge = TextView(this).apply {
+            textSize = 12f
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(230, 180, 30, 30))
-            setPadding(24, 12, 24, 12)
+            setBackgroundColor(Color.argb(220, 20, 20, 20))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            maxWidth = dp(300)
         }
-        windowManager.addView(hintBadgeView, badgeParams)
+        wm.addView(badge, badgeParams)
 
-        val sideParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            x = 24
-            y = 370
+        val sp = floatingParams(dp(18), dp(112))
+        scanParams = sp
+        scanButton = makeFloatingButton("สแกน", sp) {
+            if (playerOrange == null) refreshBadge("เลือกสีก่อน! · แตะปุ่มสี")
+            else scanBoard()
         }
-        sideButtonView = Button(this).apply {
-            text = "เลือกสีก่อน!"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#D32F2F"))
-            setPadding(28, 12, 28, 12)
-            setOnClickListener {
-                playerIsOrange = when (playerIsOrange) {
-                    null -> true
-                    true -> false
-                    false -> true
-                }
-                updateSideButtonUI()
+        wm.addView(scanButton, sp)
+
+        val cp = floatingParams(dp(18), dp(166))
+        colorParams = cp
+        colorButton = makeFloatingButton("เลือกสีก่อน!", cp) {
+            playerOrange = when (playerOrange) {
+                null -> true
+                true -> false
+                false -> true
             }
+            updateColorButton()
+            refreshBadge("เลือก ${lockedLabel()} แล้ว · กดสแกน")
         }
-        windowManager.addView(sideButtonView, sideParams)
-
-        val btnParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            x = 24
-            y = 260
-        }
-        scanButtonView = Button(this).apply {
-            text = "สแกน"
-            textSize = 15f
-            setTextColor(Color.BLACK)
-            setBackgroundColor(Color.parseColor("#00FF66"))
-            setPadding(36, 18, 36, 18)
-            setOnClickListener { triggerScan() }
-        }
-        windowManager.addView(scanButtonView, btnParams)
+        wm.addView(colorButton, cp)
+        updateColorButton()
     }
 
-    private fun updateSideButtonUI() {
-        sideButtonView?.apply {
-            when (playerIsOrange) {
-                true -> {
-                    text = "เรา:ส้ม"
-                    setTextColor(Color.WHITE)
-                    setBackgroundColor(Color.parseColor("#E65100"))
-                    hintBadgeView?.setBackgroundColor(Color.argb(225, 18, 18, 18))
-                    hintBadgeView?.text = "ล็อกฝั่ง: ส้ม พร้อมสแกน"
+    private fun floatingParams(x0: Int, y0: Int) = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+        PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        x = x0
+        y = y0
+    }
+
+    private fun makeFloatingButton(
+        label: String,
+        params: WindowManager.LayoutParams,
+        click: () -> Unit
+    ): TextView {
+        val v = TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(13), dp(9), dp(13), dp(9))
+            setBackgroundColor(Color.argb(235, 35, 35, 35))
+            elevation = dp(8).toFloat()
+            setOnClickListener { click() }
+        }
+        installDrag(v, params)
+        return v
+    }
+
+    private fun installDrag(view: View, params: WindowManager.LayoutParams) {
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var dragged = false
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    startX = params.x
+                    startY = params.y
+                    dragged = false
+                    v.isPressed = true
+                    true
                 }
-                false -> {
-                    text = "เรา:ขาว"
-                    setTextColor(Color.BLACK)
-                    setBackgroundColor(Color.parseColor("#EEEEEE"))
-                    hintBadgeView?.setBackgroundColor(Color.argb(225, 18, 18, 18))
-                    hintBadgeView?.text = "ล็อกฝั่ง: ขาว พร้อมสแกน"
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (!dragged && sqrt(dx * dx + dy * dy) >= 12f) dragged = true
+                    if (dragged) {
+                        params.x = startX + dx.toInt()
+                        params.y = startY + dy.toInt()
+                        try { wm.updateViewLayout(v, params) } catch (_: Exception) { }
+                    }
+                    true
                 }
-                null -> {
-                    text = "เลือกสีก่อน!"
-                    setTextColor(Color.WHITE)
-                    setBackgroundColor(Color.parseColor("#D32F2F"))
+                MotionEvent.ACTION_UP -> {
+                    v.isPressed = false
+                    if (!dragged) v.performClick()
+                    true
                 }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    true
+                }
+                else -> true
             }
         }
     }
 
-    private fun triggerScan() {
-        if (isScanning) return
-        if (playerIsOrange == null) {
-            hintBadgeView?.setBackgroundColor(Color.argb(230, 180, 30, 30))
-            hintBadgeView?.text = "กรุณากดปุ่มเลือกสี ส้ม/ขาว ก่อนสแกน!"
-            arrowOverlayView?.clear()
+    private fun scanBoard() {
+        if (playerOrange == null) {
+            refreshBadge("เลือกสีก่อน! · ยังไม่สแกน")
             return
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            hintBadgeView?.text = "ต้องใช้ Android 11 ขึ้นไป"
+        if (scanning) return
+        if (Build.VERSION.SDK_INT < 30) {
+            refreshBadge("ต้องใช้ Android 11+ สำหรับ takeScreenshot()")
             return
         }
-
-        isScanning = true
-        hintBadgeView?.setBackgroundColor(Color.argb(225, 18, 18, 18))
-        hintBadgeView?.text = "กำลังสแกนและวิเคราะห์..."
-        arrowOverlayView?.clear()
-
-        val lockedOrange = playerIsOrange!!
+        if ((serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0) {
+            refreshBadge("เปิด canTakeScreenshot ใน accessibility_service_config.xml ก่อน")
+            return
+        }
+        scanning = true
+        arrowView?.clear()
+        setOverlayVisible(false)
         mainHandler.postDelayed({
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                mainExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        val hwBuffer = screenshot.hardwareBuffer
-                        val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
-                        val softBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
-                        hwBuffer.close()
-                        if (softBitmap == null) {
-                            finishScan("จับภาพไม่สำเร็จ")
-                            return
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            setOverlayVisible(true)
+                            try {
+                                val hardware = Bitmap.wrapHardwareBuffer(
+                                    screenshot.hardwareBuffer,
+                                    screenshot.colorSpace
+                                )
+                                val bitmap = hardware?.copy(Bitmap.Config.ARGB_8888, false)
+                                try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+                                if (bitmap == null) {
+                                    refreshBadge("อ่านภาพหน้าจอไม่สำเร็จ")
+                                    scanning = false
+                                    return
+                                }
+                                worker.execute {
+                                    try {
+                                        analyzeScreenshot(bitmap)
+                                    } catch (e: Exception) {
+                                        refreshBadge("ประมวลผลภาพไม่ได้: ${e.javaClass.simpleName}")
+                                    } finally {
+                                        bitmap.recycle()
+                                        mainHandler.post { scanning = false }
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+                                scanning = false
+                                refreshBadge("ประมวลผลภาพไม่ได้: ${e.javaClass.simpleName}")
+                            }
                         }
-                        worker.execute {
-                            processBoardBitmap(softBitmap, lockedOrange)
-                            softBitmap.recycle()
-                        }
-                    }
 
-                    override fun onFailure(errorCode: Int) {
-                        finishScan("สแกนไม่ผ่าน (code $errorCode)")
+                        override fun onFailure(errorCode: Int) {
+                            setOverlayVisible(true)
+                            scanning = false
+                            refreshBadge("จับภาพไม่สำเร็จ · error $errorCode")
+                        }
                     }
-                }
-            )
-        }, 120L)
+                )
+            } catch (e: Exception) {
+                setOverlayVisible(true)
+                scanning = false
+                refreshBadge("จับภาพไม่สำเร็จ: ${e.javaClass.simpleName}")
+            }
+        }, 100L)
     }
 
-    private fun processBoardBitmap(bmp: Bitmap, isOrange: Boolean) {
-        val w = bmp.width
-        val h = bmp.height
-        val boardSize = w.toFloat()
-        val boardTop = h * 0.277f
-        val cell = boardSize / 8f
+    private fun analyzeScreenshot(bitmap: Bitmap) {
+        val w = bitmap.width.toFloat()
+        val h = bitmap.height.toFloat()
+        val landscape = w > h
+        val boardLeft = if (landscape) w * 0.561f else 0f
+        val boardTop = if (landscape) 0f else h * 0.277f
+        val boardW = if (landscape) w * 0.429f else w
+        val boardH = if (landscape) h else w
+        val cellW = boardW / 8f
+        val cellH = boardH / 8f
 
         val board = Array(8) { IntArray(8) }
-        var pCount = 0
-        var oCount = 0
-        var pKingCount = 0
-        var oKingCount = 0
-
-        for (r in 0..7) {
-            for (c in 0..7) {
-                if ((r + c) % 2 == 1) {
-                    val raw = classifyRawSquare(bmp, (c + 0.5f) * cell, boardTop + (r + 0.5f) * cell, cell)
-                    when (raw) {
-                        RAW_ORANGE_MAN -> if (isOrange) { board[r][c] = MakhosEngine.P_MAN; pCount++ } else { board[r][c] = MakhosEngine.O_MAN; oCount++ }
-                        RAW_ORANGE_KING -> if (isOrange) { board[r][c] = MakhosEngine.P_KING; pCount++; pKingCount++ } else { board[r][c] = MakhosEngine.O_KING; oCount++; oKingCount++ }
-                        RAW_WHITE_MAN -> if (!isOrange) { board[r][c] = MakhosEngine.P_MAN; pCount++ } else { board[r][c] = MakhosEngine.O_MAN; oCount++ }
-                        RAW_WHITE_KING -> if (!isOrange) { board[r][c] = MakhosEngine.P_KING; pCount++; pKingCount++ } else { board[r][c] = MakhosEngine.O_KING; oCount++; oKingCount++ }
-                        else -> board[r][c] = MakhosEngine.EMPTY
-                    }
-                }
+        var seen = 0
+        for (r in 0..7) for (c in 0..7) {
+            if ((r + c) % 2 != 1) continue
+            val x0 = (boardLeft + c * cellW).toInt().coerceIn(0, bitmap.width - 1)
+            val y0 = (boardTop + r * cellH).toInt().coerceIn(0, bitmap.height - 1)
+            val x1 = (boardLeft + (c + 1) * cellW).toInt().coerceIn(x0 + 1, bitmap.width)
+            val y1 = (boardTop + (r + 1) * cellH).toInt().coerceIn(y0 + 1, bitmap.height)
+            val piece = classifyCell(bitmap, x0, y0, x1, y1)
+            if (piece != 0) {
+                board[r][c] = if (playerOrange == true) piece else -piece
+                seen++
             }
         }
-
-        if (pCount == 0 || oCount == 0) {
-            finishScan("ไม่พบหมากครบ (เรา:$pCount เขา:$oCount)")
+        if (seen < 1) {
+            mainHandler.post { arrowView?.clear() }
+            refreshBadge("${lockedLabel()} · ไม่พบหมาก · ลองจัดกระดานให้เต็มจอ")
             return
         }
 
-        val bestMove = MakhosEngine.findBestMove(board, isPlayerTurn = true)
-        if (bestMove == null) {
-            finishScan("ไม่มีตาเดินที่ถูกกติกา")
+        val move = MakhosEngine.findBestMove(board, true)
+        if (move == null) {
+            mainHandler.post { arrowView?.clear() }
+            refreshBadge("${lockedLabel()} · ไม่มีตาเดินที่ถูกกติกา")
             return
         }
-
-        val movePath = if (bestMove.path.size >= 2) bestMove.path
-        else listOf(bestMove.fromRow to bestMove.fromCol, bestMove.toRow to bestMove.toCol)
-
-        val points = movePath.map { (r, c) -> Pair((c + 0.5f) * cell, boardTop + (r + 0.5f) * cell) }
-        val pathText = movePath.joinToString(" -> ") { (r, c) -> (r * 4 + (c / 2) + 1).toString() }
-        val sideLabel = if (isOrange) "ส้ม" else "ขาว"
+        val pKings = board.sumOf { line -> line.count { it == MakhosEngine.P_KING } }
+        val oKings = board.sumOf { line -> line.count { it == MakhosEngine.O_KING } }
         val status = when {
-            bestMove.score >= 90000 -> "ชนะ 100%!"
-            bestMove.score <= -90000 -> "แพ้บังคับ"
-            bestMove.score >= 180 -> "ได้เปรียบ"
-            bestMove.score <= -180 -> "เสียเปรียบ"
+            move.score <= -MakhosEngine.MATE -> "แพ้บังคับ"
+            move.score >= MakhosEngine.MATE -> "ชนะ 100%!"
+            move.score >= 300 -> "ได้เปรียบ"
+            move.score <= -300 -> "เสียเปรียบ"
             else -> "สูสี"
         }
-        val text = "เรา:$sideLabel ฮ:$pKingCount/$oKingCount ($status ${bestMove.score})\n$pathText"
-
-        mainHandler.post {
-            hintBadgeView?.text = text
-            arrowOverlayView?.setPath(points, cell * 0.42f)
-            isScanning = false
+        val route = move.path.ifEmpty {
+            listOf(move.fromRow to move.fromCol, move.toRow to move.toCol)
         }
+        mainHandler.post { arrowView?.setMove(route, boardLeft, boardTop, cellW, cellH) }
+        val pathText = route.joinToString(" → ") {
+            MakhosEngine.toSquareNum(it.first, it.second).toString()
+        }
+        refreshBadge(
+            "${lockedLabel()} · ฮ:$pKings/$oKings · $status\nคะแนน ${move.score} · $pathText"
+        )
     }
 
-    private fun classifyRawSquare(bmp: Bitmap, cx: Float, cy: Float, cell: Float): Int {
-        val cRad = (cell * 0.24f).toInt().coerceAtLeast(4)
-        var sumR = 0.0; var sumR2 = 0.0; var cCount = 0
-        val cx0 = (cx.toInt() - cRad).coerceAtLeast(0)
-        val cx1 = (cx.toInt() + cRad).coerceAtMost(bmp.width - 1)
-        val cy0 = (cy.toInt() - cRad).coerceAtLeast(0)
-        val cy1 = (cy.toInt() + cRad).coerceAtMost(bmp.height - 1)
-        var y = cy0
-        while (y <= cy1) {
-            var x = cx0
-            while (x <= cx1) {
-                val r = Color.red(bmp.getPixel(x, y)).toDouble()
-                sumR += r; sumR2 += r * r; cCount++
-                x += 2
+    private fun classifyCell(b: Bitmap, x0: Int, y0: Int, x1: Int, y1: Int): Int {
+        val w = x1 - x0
+        val h = y1 - y0
+        if (w < 4 || h < 4) return 0
+        var total = 0
+        var white = 0
+        var dark = 0
+        var darkLeft = 0
+        var darkRight = 0
+        var centerN = 0
+        var centerSum = 0.0
+        var centerSq = 0.0
+        val stepX = maxOf(1, w / 42)
+        val stepY = maxOf(1, h / 42)
+        for (y in y0 until y1 step stepY) for (x in x0 until x1 step stepX) {
+            val color = b.getPixel(x, y)
+            val r = Color.red(color)
+            val g = Color.green(color)
+            val bl = Color.blue(color)
+            total++
+            if (abs(r - g) < 20 && bl > 120) white++
+            if (r < 75 && g < 75 && bl < 75) {
+                dark++
+                if (x < x0 + w / 2) darkLeft++ else darkRight++
             }
-            y += 2
-        }
-        if (cCount == 0) return RAW_EMPTY
-        val meanR = sumR / cCount
-        val stdR = sqrt(((sumR2 / cCount) - meanR * meanR).coerceAtLeast(0.0))
-
-        val fx0 = (cx - 0.46f * cell).toInt().coerceAtLeast(0)
-        val fx1 = (cx + 0.46f * cell).toInt().coerceAtMost(bmp.width - 1)
-        val fy0 = (cy - 0.46f * cell).toInt().coerceAtLeast(0)
-        val fy1 = (cy + 0.46f * cell).toInt().coerceAtMost(bmp.height - 1)
-        val midX = cx.toInt()
-        var whitePx = 0; var darkTotal = 0; var totalPx = 0
-        var darkLeft = 0; var leftPx = 0; var darkRight = 0; var rightPx = 0
-        y = fy0
-        while (y <= fy1) {
-            var x = fx0
-            while (x <= fx1) {
-                val p = bmp.getPixel(x, y)
-                val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
-                totalPx++
-                if (abs(r - g) < 20 && b > 120) whitePx++
-                val isDark = (r < 75 && g < 75 && b < 75)
-                if (isDark) darkTotal++
-                if (x < midX) { leftPx++; if (isDark) darkLeft++ } else { rightPx++; if (isDark) darkRight++ }
-                x += 2
+            if (x in (x0 + w / 4)..(x0 + 3 * w / 4) &&
+                y in (y0 + h / 4)..(y0 + 3 * h / 4)
+            ) {
+                centerN++
+                centerSum += r
+                centerSq += r.toDouble() * r
             }
-            y += 2
         }
-        if (totalPx == 0) return RAW_EMPTY
-        val whitePct = (whitePx * 100.0) / totalPx
-        val darkPct = (darkTotal * 100.0) / totalPx
-        val darkLeftPct = if (leftPx > 0) (darkLeft * 100.0) / leftPx else 0.0
-        val darkRightPct = if (rightPx > 0) (darkRight * 100.0) / rightPx else 0.0
-        if (whitePct > 15.0) return if (darkLeftPct > 17.5 || darkPct > 15.0) RAW_WHITE_KING else RAW_WHITE_MAN
-        if (stdR > 42.0) return if (darkPct > 5.5 || (darkLeftPct - darkRightPct) > 3.0) RAW_ORANGE_KING else RAW_ORANGE_MAN
-        return RAW_EMPTY
+        if (total < 2 || centerN == 0) return 0
+        val half = total / 2f
+        val mean = centerSum / centerN
+        val stdR = sqrt(maxOf(0.0, centerSq / centerN - mean * mean))
+        val whitePct = white * 100f / total
+        val darkPct = dark * 100f / total
+        val darkLeftPct = darkLeft * 100f / half
+        val darkRightPct = darkRight * 100f / half
+
+        val orange = stdR > 42.0
+        val whitePiece = whitePct > 15f
+        val orangeKing = orange && (darkPct > 5.5f || darkLeftPct - darkRightPct > 3.0f)
+        val whiteKing = whitePiece && (darkLeftPct > 17.5f || darkPct > 15.0f)
+
+        return when {
+            orangeKing -> MakhosEngine.P_KING
+            orange -> MakhosEngine.P_MAN
+            whiteKing -> MakhosEngine.O_KING
+            whitePiece -> MakhosEngine.O_MAN
+            else -> 0
+        }
     }
 
-    private fun finishScan(message: String) {
+    private fun lockedLabel(): String = when (playerOrange) {
+        true -> "เรา:ส้ม"
+        false -> "เรา:ขาว"
+        null -> "เลือกสีก่อน!"
+    }
+
+    private fun setOverlayVisible(visible: Boolean) {
+        val update = Runnable {
+            val state = if (visible) View.VISIBLE else View.INVISIBLE
+            arrowView?.visibility = state
+            badge?.visibility = state
+            scanButton?.visibility = state
+            colorButton?.visibility = state
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) update.run()
+        else mainHandler.post(update)
+    }
+
+    private fun updateColorButton() {
+        val button = colorButton ?: return
+        when (playerOrange) {
+            true -> {
+                button.text = "เรา:ส้ม"
+                button.setBackgroundColor(Color.rgb(230, 81, 0))
+                button.setTextColor(Color.WHITE)
+            }
+            false -> {
+                button.text = "เรา:ขาว"
+                button.setBackgroundColor(Color.rgb(238, 238, 238))
+                button.setTextColor(Color.BLACK)
+            }
+            null -> {
+                button.text = "เลือกสีก่อน!"
+                button.setBackgroundColor(Color.rgb(211, 47, 47))
+                button.setTextColor(Color.WHITE)
+            }
+        }
+    }
+
+    private fun refreshBadge(message: String) {
         mainHandler.post {
-            hintBadgeView?.text = message
-            arrowOverlayView?.clear()
-            isScanning = false
+            badge?.text = message
+            updateColorButton()
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onInterrupt() {}
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onInterrupt() = Unit
 
     override fun onDestroy() {
         super.onDestroy()
+        listOfNotNull(arrowView, badge, scanButton, colorButton).forEach {
+            try { wm.removeView(it) } catch (_: Exception) { }
+        }
+        arrowView = null
+        badge = null
+        scanButton = null
+        colorButton = null
         worker.shutdownNow()
-        arrowOverlayView?.let { windowManager.removeView(it) }
-        hintBadgeView?.let { windowManager.removeView(it) }
-        scanButtonView?.let { windowManager.removeView(it) }
-        sideButtonView?.let { windowManager.removeView(it) }
     }
 
-    private class MoveArrowView(service: AccessibilityService) : View(service) {
-        private var pathPoints: List<Pair<Float, Float>> = emptyList()
-        private var radius = 40f
-        private val screenLoc = IntArray(2)
-        private val srcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#00FF66"); style = Paint.Style.STROKE; strokeWidth = 9f }
-        private val dstPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(95, 0, 255, 102); style = Paint.Style.FILL }
-        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFE600"); style = Paint.Style.STROKE; strokeWidth = 10f; strokeCap = Paint.Cap.ROUND }
-        private val stepCirclePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(220, 0, 150, 255); style = Paint.Style.FILL }
-        private val stepTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 30f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER }
+    private inner class MoveArrowView : View(this@MakhosOverlayService) {
+        private var route: List<Pair<Int, Int>> = emptyList()
+        private var left = 0f
+        private var top = 0f
+        private var cellW = 0f
+        private var cellH = 0f
+        private val location = IntArray(2)
 
-        fun setPath(points: List<Pair<Float, Float>>, r: Float) { pathPoints = points; radius = r; invalidate() }
-        fun clear() { pathPoints = emptyList(); invalidate() }
+        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.YELLOW
+            style = Paint.Style.STROKE
+            strokeWidth = dp(4).toFloat()
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.GREEN
+            style = Paint.Style.STROKE
+            strokeWidth = dp(3).toFloat()
+        }
+        private val blue = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(25, 110, 255)
+            style = Paint.Style.FILL
+        }
+        private val whiteText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = dp(13).toFloat()
+            isFakeBoldText = true
+        }
+
+        fun setMove(
+            points: List<Pair<Int, Int>>,
+            boardLeft: Float,
+            boardTop: Float,
+            cw: Float,
+            ch: Float
+        ) {
+            route = points.toList()
+            left = boardLeft; top = boardTop; cellW = cw; cellH = ch
+            invalidate()
+        }
+
+        fun clear() {
+            route = emptyList()
+            invalidate()
+        }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (pathPoints.size < 2) return
-            getLocationOnScreen(screenLoc)
+            if (route.size < 2) return
+            getLocationOnScreen(location)
             canvas.save()
-            canvas.translate(-screenLoc[0].toFloat(), -screenLoc[1].toFloat())
-            for (i in 0 until pathPoints.size - 1) {
-                canvas.drawLine(pathPoints[i].first, pathPoints[i].second, pathPoints[i + 1].first, pathPoints[i + 1].second, linePaint)
+            canvas.translate(-location[0].toFloat(), -location[1].toFloat())
+
+            val path = Path()
+            val first = route.first()
+            val fx = left + (first.second + 0.5f) * cellW
+            val fy = top + (first.first + 0.5f) * cellH
+            path.moveTo(fx, fy)
+            for (i in 1 until route.size) {
+                val p = route[i]
+                path.lineTo(left + (p.second + 0.5f) * cellW, top + (p.first + 0.5f) * cellH)
             }
-            canvas.drawCircle(pathPoints.first().first, pathPoints.first().second, radius, srcPaint)
-            canvas.drawCircle(pathPoints.last().first, pathPoints.last().second, radius, dstPaint)
-            canvas.drawCircle(pathPoints.last().first, pathPoints.last().second, radius, srcPaint)
-            if (pathPoints.size > 2) {
-                val textOffset = (stepTextPaint.descent() + stepTextPaint.ascent()) / 2f
-                for (i in 1 until pathPoints.size) {
-                    val (px, py) = pathPoints[i]
-                    canvas.drawCircle(px, py, if (i == pathPoints.lastIndex) 24f else 22f, stepCirclePaint)
-                    canvas.drawText(i.toString(), px, py - textOffset, stepTextPaint)
-                }
+            canvas.drawPath(path, line)
+            val last = route.last()
+            canvas.drawCircle(fx, fy, minOf(cellW, cellH) * 0.38f, ring)
+            val ex = left + (last.second + 0.5f) * cellW
+            val ey = top + (last.first + 0.5f) * cellH
+            canvas.drawCircle(ex, ey, minOf(cellW, cellH) * 0.38f, ring)
+
+            if (route.size > 2) for (i in 1 until route.size) {
+                val p = route[i]
+                val x = left + (p.second + 0.5f) * cellW
+                val y = top + (p.first + 0.5f) * cellH
+                val radius = minOf(cellW, cellH) * 0.16f
+                canvas.drawCircle(x, y, radius, blue)
+                canvas.drawText(i.toString(), x, y + whiteText.textSize * 0.35f, whiteText)
             }
             canvas.restore()
         }
