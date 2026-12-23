@@ -259,9 +259,8 @@ class MakhosOverlayService : AccessibilityService() {
         cellW: Float,
         cellH: Float
     ): Triple<Int, Int, Int> {
-        val medR = ArrayList<Int>(32)
-        val medG = ArrayList<Int>(32)
-        val medB = ArrayList<Int>(32)
+        data class Cand(val v: Double, val r: Int, val g: Int, val b: Int)
+        val cands = ArrayList<Cand>(32)
         for (r in 0..7) for (c in 0..7) {
             if ((r + c) % 2 != 1) continue
             val x0 = (boardLeft + c * cellW).toInt().coerceIn(0, bitmap.width - 1)
@@ -270,16 +269,39 @@ class MakhosOverlayService : AccessibilityService() {
             val y1 = (boardTop + (r + 1) * cellH).toInt().coerceIn(y0 + 1, bitmap.height)
             val w = x1 - x0
             val h = y1 - y0
-            val px = bitmap.getPixel(x0 + w / 2, y0 + h / 2)
-            medR.add(Color.red(px))
-            medG.add(Color.green(px))
-            medB.add(Color.blue(px))
+            val sx = maxOf(1, w / 12)
+            val sy = maxOf(1, h / 12)
+            var n = 0
+            var sr = 0.0
+            var sg = 0.0
+            var sb = 0.0
+            var sq = 0.0
+            for (y in (y0 + h / 4) until (y1 - h / 4) step sy) {
+                for (x in (x0 + w / 4) until (x1 - w / 4) step sx) {
+                    val px = bitmap.getPixel(x, y)
+                    val rr = Color.red(px)
+                    val gg = Color.green(px)
+                    val bb = Color.blue(px)
+                    sr += rr
+                    sg += gg
+                    sb += bb
+                    sq += rr.toDouble() * rr
+                    n++
+                }
+            }
+            if (n > 0) {
+                val mr = sr / n
+                cands.add(Cand(sq / n - mr * mr, mr.toInt(), (sg / n).toInt(), (sb / n).toInt()))
+            }
         }
-        medR.sort()
-        medG.sort()
-        medB.sort()
-        val mid = medR.size / 2
-        return Triple(medR[mid], medG[mid], medB[mid])
+        val top = cands.sortedBy { it.v }.take(8)
+        if (top.isEmpty()) return Triple(172, 108, 72)
+        val mid = top.size / 2
+        return Triple(
+            top.map { it.r }.sorted()[mid],
+            top.map { it.g }.sorted()[mid],
+            top.map { it.b }.sorted()[mid]
+        )
     }
 
     private fun analyzeScreenshot(bitmap: Bitmap) {
