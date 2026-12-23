@@ -33,6 +33,15 @@ class MakhosOverlayService : AccessibilityService() {
 
     private var isScanning = false
 
+    // 0=empty, 1=white man, 2=orange man, 3=white king, 4=orange king
+    private companion object {
+        const val RAW_EMPTY = 0
+        const val RAW_WHITE_MAN = 1
+        const val RAW_ORANGE_MAN = 2
+        const val RAW_WHITE_KING = 3
+        const val RAW_ORANGE_KING = 4
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -40,7 +49,6 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun setupOverlayViews() {
-        // 1. ชั้นวาดวงกลม/ลูกศร เต็มจอแบบไม่เลื่อนตามแถบสถานะ
         val arrowParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -59,7 +67,6 @@ class MakhosOverlayService : AccessibilityService() {
         arrowOverlayView = MoveArrowView(this)
         windowManager.addView(arrowOverlayView, arrowParams)
 
-        // 2. ป้ายข้อความแนะนำด้านบน
         val badgeParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -72,15 +79,14 @@ class MakhosOverlayService : AccessibilityService() {
             y = 140
         }
         hintBadgeView = TextView(this).apply {
-            text = "Makhos Helper v2.1 พร้อมสแกน"
-            textSize = 15f
+            text = "Makhos Helper v2.3 (รองรับฮอส)"
+            textSize = 14f
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(215, 18, 18, 18))
-            setPadding(28, 14, 28, 14)
+            setBackgroundColor(Color.argb(220, 18, 18, 18))
+            setPadding(26, 12, 26, 12)
         }
         windowManager.addView(hintBadgeView, badgeParams)
 
-        // 3. ปุ่มลอย "สแกน" ด้านขวาล่าง
         val btnParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -111,8 +117,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
 
         isScanning = true
-        hintBadgeView?.text = "กำลังสแกน..."
-        // ซ่อนวงกลมเก่าก่อนจับภาพ จะได้ไม่ติดสีเขียวไปปนตอนอ่านหมาก
+        hintBadgeView?.text = "กำลังสแกนและวิเคราะห์..."
         arrowOverlayView?.clear()
 
         mainHandler.postDelayed({
@@ -154,20 +159,18 @@ class MakhosOverlayService : AccessibilityService() {
         val boardTop = h * 0.277f
         val cell = boardSize / 8f
 
-        // 1) อ่านสีดิบบนทั้ง 32 ช่องดำ (r+c เป็นเลขคี่)
-        val raw = Array(8) { IntArray(8) } // 0=empty, 1=white, 2=orange
+        val raw = Array(8) { IntArray(8) }
         for (r in 0..7) {
             for (c in 0..7) {
                 if ((r + c) % 2 == 1) {
-                    val cx = (boardLeft + (c + 0.5f) * cell).toInt()
-                    val cy = (boardTop + (r + 0.5f) * cell).toInt()
-                    val rad = (cell * 0.24f).toInt().coerceAtLeast(4)
-                    raw[r][c] = classifyRawSquare(bmp, cx, cy, rad)
+                    val cx = boardLeft + (c + 0.5f) * cell
+                    val cy = boardTop + (r + 0.5f) * cell
+                    raw[r][c] = classifyRawSquare(bmp, cx, cy, cell)
                 }
             }
         }
 
-        // 2) ตรวจอัตโนมัติว่าแถวล่าง (เรา) ใช้ฝาส้มหรือฝาขาว
+        // ตรวจอัตโนมัติว่าแถวล่าง (เรา) ใช้ฝาส้มหรือฝาขาว
         var botOrange = 0
         var botWhite = 0
         var topOrange = 0
@@ -175,38 +178,41 @@ class MakhosOverlayService : AccessibilityService() {
         for (r in 0..7) {
             for (c in 0..7) {
                 when (raw[r][c]) {
-                    2 -> if (r >= 5) botOrange++ else if (r <= 2) topOrange++
-                    1 -> if (r >= 5) botWhite++ else if (r <= 2) topWhite++
+                    RAW_ORANGE_MAN, RAW_ORANGE_KING -> {
+                        if (r >= 5) botOrange++ else if (r <= 2) topOrange++
+                    }
+                    RAW_WHITE_MAN, RAW_WHITE_KING -> {
+                        if (r >= 5) botWhite++ else if (r <= 2) topWhite++
+                    }
                 }
             }
         }
-        val orangeScore = (botOrange - topOrange)
-        val whiteScore = (botWhite - topWhite)
-        val playerIsOrange = orangeScore >= whiteScore
+        val playerIsOrange = (botOrange - topOrange) >= (botWhite - topWhite)
 
         val board = Array(8) { IntArray(8) }
         var pCount = 0
         var oCount = 0
+        var pKingCount = 0
+        var oKingCount = 0
+
         for (r in 0..7) {
             for (c in 0..7) {
                 when (raw[r][c]) {
-                    2 -> {
-                        if (playerIsOrange) {
-                            board[r][c] = MakhosEngine.P_MAN
-                            pCount++
-                        } else {
-                            board[r][c] = MakhosEngine.O_MAN
-                            oCount++
-                        }
+                    RAW_ORANGE_MAN -> {
+                        if (playerIsOrange) { board[r][c] = MakhosEngine.P_MAN; pCount++ }
+                        else { board[r][c] = MakhosEngine.O_MAN; oCount++ }
                     }
-                    1 -> {
-                        if (!playerIsOrange) {
-                            board[r][c] = MakhosEngine.P_MAN
-                            pCount++
-                        } else {
-                            board[r][c] = MakhosEngine.O_MAN
-                            oCount++
-                        }
+                    RAW_ORANGE_KING -> {
+                        if (playerIsOrange) { board[r][c] = MakhosEngine.P_KING; pCount++; pKingCount++ }
+                        else { board[r][c] = MakhosEngine.O_KING; oCount++; oKingCount++ }
+                    }
+                    RAW_WHITE_MAN -> {
+                        if (!playerIsOrange) { board[r][c] = MakhosEngine.P_MAN; pCount++ }
+                        else { board[r][c] = MakhosEngine.O_MAN; oCount++ }
+                    }
+                    RAW_WHITE_KING -> {
+                        if (!playerIsOrange) { board[r][c] = MakhosEngine.P_KING; pCount++; pKingCount++ }
+                        else { board[r][c] = MakhosEngine.O_KING; oCount++; oKingCount++ }
                     }
                     else -> board[r][c] = MakhosEngine.EMPTY
                 }
@@ -218,7 +224,6 @@ class MakhosOverlayService : AccessibilityService() {
             return
         }
 
-        // 3) คำนวณตาเดินที่ดีที่สุด
         val bestMove = MakhosEngine.findBestMove(board, isPlayerTurn = true)
         if (bestMove == null) {
             finishScan("ไม่มีตาเดินที่ถูกกติกา")
@@ -234,7 +239,14 @@ class MakhosOverlayService : AccessibilityService() {
         val fromSq = toGameIndySquare(bestMove.fromRow, bestMove.fromCol)
         val toSq = toGameIndySquare(bestMove.toRow, bestMove.toCol)
         val sideLabel = if (playerIsOrange) "ส้ม" else "ขาว"
-        val text = "เรา:$sideLabel | $fromSq -> $toSq (แต้ม ${bestMove.score})"
+        val status = when {
+            bestMove.score >= 90000 -> "ชนะ 100%!"
+            bestMove.score <= -90000 -> "แพ้บังคับ"
+            bestMove.score >= 180 -> "ได้เปรียบ"
+            bestMove.score <= -180 -> "เสียเปรียบ"
+            else -> "สูสี"
+        }
+        val text = "เรา:$sideLabel ฮ:$pKingCount/$oKingCount | $fromSq -> $toSq ($status ${bestMove.score})"
 
         mainHandler.post {
             hintBadgeView?.text = text
@@ -243,55 +255,99 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    /** แปลง (r, c) ให้ตรงกับตัวเลขที่พิมพ์บนกระดาน GameIndy (1 บนซ้าย -> 32 ล่างขวา) */
     private fun toGameIndySquare(row: Int, col: Int): Int {
         return row * 4 + (col / 2) + 1
     }
 
-    /** แยกช่องว่าง / ฝาขาว / ฝาส้ม จากค่าสีเฉลี่ยและส่วนเบี่ยงเบนสีแดง */
-    private fun classifyRawSquare(bmp: Bitmap, cx: Int, cy: Int, rad: Int): Int {
+    /** แยกทั้งเบี้ย และฮอส (ฝาซ้อน 2 ชั้นเยื้องซ้าย) จากค่าสีและสัดส่วนเงาดำขอบฝา */
+    private fun classifyRawSquare(bmp: Bitmap, cx: Float, cy: Float, cell: Float): Int {
+        // 1) วัดบริเวณกลางช่องเพื่อหาว่าเป็น ฝาขาว / ฝาส้ม / ว่าง
+        val cRad = (cell * 0.24f).toInt().coerceAtLeast(4)
         var sumR = 0.0
         var sumG = 0.0
         var sumB = 0.0
         var sumR2 = 0.0
-        var count = 0
+        var cCount = 0
 
-        val x0 = (cx - rad).coerceAtLeast(0)
-        val x1 = (cx + rad).coerceAtMost(bmp.width - 1)
-        val y0 = (cy - rad).coerceAtLeast(0)
-        val y1 = (cy + rad).coerceAtMost(bmp.height - 1)
+        val cx0 = (cx.toInt() - cRad).coerceAtLeast(0)
+        val cx1 = (cx.toInt() + cRad).coerceAtMost(bmp.width - 1)
+        val cy0 = (cy.toInt() - cRad).coerceAtLeast(0)
+        val cy1 = (cy.toInt() + cRad).coerceAtMost(bmp.height - 1)
 
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            while (x <= x1) {
+        var y = cy0
+        while (y <= cy1) {
+            var x = cx0
+            while (x <= cx1) {
                 val p = bmp.getPixel(x, y)
                 val r = Color.red(p).toDouble()
                 val g = Color.green(p).toDouble()
                 val b = Color.blue(p).toDouble()
-                sumR += r
-                sumG += g
-                sumB += b
-                sumR2 += r * r
-                count++
+                sumR += r; sumG += g; sumB += b; sumR2 += r * r
+                cCount++
                 x += 2
             }
             y += 2
         }
-        if (count == 0) return 0
+        if (cCount == 0) return RAW_EMPTY
 
-        val meanR = sumR / count
-        val meanG = sumG / count
-        val meanB = sumB / count
-        val varR = (sumR2 / count) - (meanR * meanR)
+        val meanR = sumR / cCount
+        val varR = (sumR2 / cCount) - (meanR * meanR)
         val stdR = sqrt(varR.coerceAtLeast(0.0))
 
-        // ฝาส้ม GameIndy: ลวดลายโลโก้ทำให้ค่า stdR สูงมาก (> 42)
-        if (stdR > 42.0) return 2
-        // ฝาขาว: สี R กับ G ใกล้กันมาก และสีฟ้า (B) สว่าง (> 105)
-        if (abs(meanR - meanG) < 25.0 && meanB > 105.0) return 1
-        // ช่องน้ำตาลว่าง
-        return 0
+        // 2) วัดสัดส่วนพิกเซลสีขาว และเงาดำขอบฝา (ซ้าย vs ขวา) เต็มช่อง เพื่อจับตัวฮอส
+        val fx0 = (cx - 0.46f * cell).toInt().coerceAtLeast(0)
+        val fx1 = (cx + 0.46f * cell).toInt().coerceAtMost(bmp.width - 1)
+        val fy0 = (cy - 0.46f * cell).toInt().coerceAtLeast(0)
+        val fy1 = (cy + 0.46f * cell).toInt().coerceAtMost(bmp.height - 1)
+        val midX = cx.toInt()
+
+        var whitePx = 0
+        var darkTotal = 0
+        var totalPx = 0
+        var darkLeft = 0
+        var leftPx = 0
+        var darkRight = 0
+        var rightPx = 0
+
+        y = fy0
+        while (y <= fy1) {
+            var x = fx0
+            while (x <= fx1) {
+                val p = bmp.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                totalPx++
+                if (abs(r - g) < 20 && b > 120) whitePx++
+                val isDark = (r < 75 && g < 75 && b < 75)
+                if (isDark) darkTotal++
+                if (x < midX) {
+                    leftPx++
+                    if (isDark) darkLeft++
+                } else {
+                    rightPx++
+                    if (isDark) darkRight++
+                }
+                x += 2
+            }
+            y += 2
+        }
+        if (totalPx == 0) return RAW_EMPTY
+
+        val whitePct = (whitePx * 100.0) / totalPx
+        val darkPct = (darkTotal * 100.0) / totalPx
+        val darkLeftPct = if (leftPx > 0) (darkLeft * 100.0) / leftPx else 0.0
+        val darkRightPct = if (rightPx > 0) (darkRight * 100.0) / rightPx else 0.0
+
+        // ฝาขาว: whitePct ประมาณ 30% | ฮอสขาวมีเงาดำซ้าย ~26.7% (เบี้ยปกติ ~10.5%)
+        if (whitePct > 15.0) {
+            return if (darkLeftPct > 17.5 || darkPct > 15.0) RAW_WHITE_KING else RAW_WHITE_MAN
+        }
+        // ฝาส้ม: stdR สูง (> 42) | ฮอสส้มมีฝาซ้อนซ้าย เงาดำซ้ายสูงกว่าขวาชัด
+        if (stdR > 42.0) {
+            return if (darkPct > 5.5 || (darkLeftPct - darkRightPct) > 3.0) RAW_ORANGE_KING else RAW_ORANGE_MAN
+        }
+        return RAW_EMPTY
     }
 
     private fun finishScan(message: String) {
@@ -353,7 +409,6 @@ class MakhosOverlayService : AccessibilityService() {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (!hasMove) return
-            // ชดเชยตำแหน่ง View บนจอจริง กันวงกลมเลื่อนตามแถบสถานะ/รอยบาก
             getLocationOnScreen(screenLoc)
             val ox = -screenLoc[0].toFloat()
             val oy = -screenLoc[1].toFloat()
