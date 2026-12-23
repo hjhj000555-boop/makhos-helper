@@ -5,7 +5,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * เอนจินหมากฮอสไทย (Thai Checkers / Makhos) v2.5
+ * เอนจินหมากฮอสไทย (Thai Checkers / Makhos) v2.6
+ * - กติกาฮอสไทยจริง: ฮอสเดินธรรมดาวิ่งยาวได้ แต่เวลากินต้องลง "ช่องติดหลังตัวที่กิน" เท่านั้น
  * - บันทึกเส้นทางซิกแซกทุกจุดเลี้ยว (path) สำหรับตากินต่อเนื่อง
  * - ใช้ Iterative Deepening + Alpha-Beta + Quiescence (คุมเวลา 1.5 วิ/ตา)
  */
@@ -20,7 +21,7 @@ object MakhosEngine {
     private const val INF = 1_000_000
     private const val WIN_SCORE = 100_000
     private const val TIME_LIMIT_MS = 1500L
-    private const val MAX_DEPTH = 12
+    private const val MAX_DEPTH = 14
 
     @Volatile
     private var deadlineMs = 0L
@@ -383,6 +384,7 @@ object MakhosEngine {
         var foundMore = false
 
         for ((dr, dc) in dirs) {
+            // พุ่งตามแนวทแยงผ่านช่องว่างเพื่อเข้าหาตัวศัตรูจากระยะไกลได้
             var nr = r + dr
             var nc = c + dc
             while (inBounds(nr, nc) && board[nr][nc] == EMPTY) {
@@ -393,9 +395,10 @@ object MakhosEngine {
                 val p = board[nr][nc]
                 val isEnemy = (isPlayer && p < 0) || (!isPlayer && p > 0)
                 if (isEnemy && !captured.contains(nr to nc)) {
-                    var landR = nr + dr
-                    var landC = nc + dc
-                    while (inBounds(landR, landC) && board[landR][landC] == EMPTY) {
+                    // กติกาหมากฮอสไทย: กินแล้วต้องลง "1 ช่องติดหลังตัวที่กิน" เท่านั้น
+                    val landR = nr + dr
+                    val landC = nc + dc
+                    if (inBounds(landR, landC) && board[landR][landC] == EMPTY) {
                         foundMore = true
                         val simBoard = copyBoard(board)
                         simBoard[nr][nc] = EMPTY
@@ -412,8 +415,6 @@ object MakhosEngine {
                             path + (landR to landC),
                             out
                         )
-                        landR += dr
-                        landC += dc
                     }
                 }
             }
