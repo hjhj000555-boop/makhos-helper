@@ -476,7 +476,7 @@ class MakhosOverlayService : AccessibilityService() {
         val isDefaultWhite = whitePct >= 15f && tealPct < 2.0f && centerSatAvg < 28.0
         val orangeKing = diagCapPct >= 5.0f ||
             darkPct > 10.0f || (darkLeftPct - darkRightPct) > 5.0f
-        val whiteKing = darkPct > 20.0f || (darkLeftPct - darkRightPct) > 6.0f
+        val whiteKing = (darkLeftPct - darkRightPct) > 12.0f || darkPct > 24.0f
 
         return if (myOrange) {
             if (isDefaultOrange) {
