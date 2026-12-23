@@ -248,7 +248,7 @@ class MakhosOverlayService : AccessibilityService() {
                 scanning = false
                 refreshBadge("จับภาพไม่สำเร็จ: ${e.javaClass.simpleName}")
             }
-        }, 100L)
+        }, 200L)
     }
 
     private fun analyzeScreenshot(bitmap: Bitmap) {
@@ -351,16 +351,16 @@ class MakhosOverlayService : AccessibilityService() {
         val darkLeftPct = darkLeft * 100f / half
         val darkRightPct = darkRight * 100f / half
 
-        val orange = stdR > 42.0
         val whitePiece = whitePct > 15f
-        val orangeKing = orange && (darkPct > 5.5f || darkLeftPct - darkRightPct > 3.0f)
+        val orange = !whitePiece && stdR > 42.0
         val whiteKing = whitePiece && (darkLeftPct > 17.5f || darkPct > 15.0f)
+        val orangeKing = orange && (darkPct > 5.5f || darkLeftPct - darkRightPct > 3.0f)
 
         return when {
-            orangeKing -> MakhosEngine.P_KING
-            orange -> MakhosEngine.P_MAN
             whiteKing -> MakhosEngine.O_KING
             whitePiece -> MakhosEngine.O_MAN
+            orangeKing -> MakhosEngine.P_KING
+            orange -> MakhosEngine.P_MAN
             else -> 0
         }
     }
