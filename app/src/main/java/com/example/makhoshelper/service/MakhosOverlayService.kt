@@ -252,16 +252,17 @@ class MakhosOverlayService : AccessibilityService() {
         }, 200L)
     }
 
-    private fun estimateBoardBg(
+    private fun estimateHalfBg(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
         cellW: Float,
-        cellH: Float
+        cellH: Float,
+        rows: IntRange
     ): Triple<Int, Int, Int> {
         data class Cand(val v: Double, val r: Int, val g: Int, val b: Int)
-        val cands = ArrayList<Cand>(32)
-        for (r in 0..7) for (c in 0..7) {
+        val cands = ArrayList<Cand>(16)
+        for (r in rows) for (c in 0..7) {
             if ((r + c) % 2 != 1) continue
             val x0 = (boardLeft + c * cellW).toInt().coerceIn(0, bitmap.width - 1)
             val y0 = (boardTop + r * cellH).toInt().coerceIn(0, bitmap.height - 1)
@@ -294,7 +295,7 @@ class MakhosOverlayService : AccessibilityService() {
                 cands.add(Cand(sq / n - mr * mr, mr.toInt(), (sg / n).toInt(), (sb / n).toInt()))
             }
         }
-        val top = cands.sortedBy { it.v }.take(8)
+        val top = cands.sortedBy { it.v }.take(4)
         if (top.isEmpty()) return Triple(172, 108, 72)
         val mid = top.size / 2
         return Triple(
@@ -315,12 +316,14 @@ class MakhosOverlayService : AccessibilityService() {
         val cellW = boardW / 8f
         val cellH = boardH / 8f
 
-        val (bgR, bgG, bgB) = estimateBoardBg(bitmap, boardLeft, boardTop, cellW, cellH)
+        val topBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 0..3)
+        val botBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 4..7)
         val myOrange = playerOrange == true
         val board = Array(8) { IntArray(8) }
         var seen = 0
         for (r in 0..7) for (c in 0..7) {
             if ((r + c) % 2 != 1) continue
+            val (bgR, bgG, bgB) = if (r < 4) topBg else botBg
             val x0 = (boardLeft + c * cellW).toInt().coerceIn(0, bitmap.width - 1)
             val y0 = (boardTop + r * cellH).toInt().coerceIn(0, bitmap.height - 1)
             val x1 = (boardLeft + (c + 1) * cellW).toInt().coerceIn(x0 + 1, bitmap.width)
