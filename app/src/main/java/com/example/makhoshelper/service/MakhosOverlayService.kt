@@ -183,8 +183,7 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
     }
-
-    private fun scanBoard() {
+        private fun scanBoard() {
         if (playerOrange == null) {
             refreshBadge("เลือกสีก่อน! · ยังไม่สแกน")
             return
@@ -252,7 +251,8 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }, 200L)
     }
-        private fun estimateBoardBg(
+
+    private fun estimateBoardBg(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -363,8 +363,7 @@ class MakhosOverlayService : AccessibilityService() {
             "${lockedLabel()} · ฮ:$pKings/$oKings · $status\nคะแนน ${move.score} · $pathText"
         )
     }
-
-    private fun classifyCell(
+        private fun classifyCell(
         b: Bitmap,
         x0: Int,
         y0: Int,
@@ -452,7 +451,7 @@ class MakhosOverlayService : AccessibilityService() {
         val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
         val isDefaultWhite = whitePct >= 15f && tealPct < 2.0f && centerSatAvg < 28.0
         val orangeKing = darkPct > 8.5f || (darkLeftPct - darkRightPct) > 4.0f
-        val whiteKing = darkLeftPct > 17.5f || darkPct > 15.0f
+        val whiteKing = darkPct > 20.0f || (darkLeftPct - darkRightPct) > 6.0f
 
         return if (myOrange) {
             if (isDefaultOrange) {
