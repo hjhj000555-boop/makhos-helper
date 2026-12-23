@@ -3,32 +3,29 @@ package com.example.makhoshelper.engine
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.random.Random
 
+/**
+ * เอนจินหมากฮอสไทย (Thai Checkers / Makhos) v2.2
+ * - ใช้ Iterative Deepening + Alpha-Beta + Move Ordering + Quiescence (เช็กจังหวะกินต่อเนื่อง)
+ * - คุมเวลาไม่เกิน 1.5 วินาทีต่อการสแกน เพื่อให้คิดลึกและไม่ค้างบนมือถือ
+ */
 object MakhosEngine {
 
     const val EMPTY = 0
-    const val P_MAN = 1
+    const val P_MAN = 1    // ผู้เล่น (ล่าง -> ขึ้นบน)
     const val P_KING = 2
-    const val O_MAN = -1
+    const val O_MAN = -1   // คู่แข่ง (บน -> ลงล่าง)
     const val O_KING = -2
 
     private const val INF = 1_000_000
-    private const val MATE_SCORE = 100_000
+    private const val WIN_SCORE = 100_000
+    private const val TIME_LIMIT_MS = 1500L
+    private const val MAX_DEPTH = 12
 
-    private val zobrist = Array(64) {
-        LongArray(5) { Random(20261223L + it * 9973L).nextLong() }
-    }
-    private val zobristTurn = Random(987654321L).nextLong()
-
-    private const val FLAG_EXACT = 0
-    private const val FLAG_LOWER = 1
-    private const val FLAG_UPPER = 2
-
-    private class TTEntry(val depth: Int, val score: Int, val flag: Int, val bestHash: Int)
-    private val transTable = HashMap<Long, TTEntry>(1 shl 18)
-
+    @Volatile
     private var deadlineMs = 0L
+
+    @Volatile
     private var timeUp = false
 
     data class Move(
@@ -39,71 +36,81 @@ object MakhosEngine {
         val captures: List<Pair<Int, Int>> = emptyList(),
         val score: Int = 0
     ) {
-        fun toSquareNotation(): String = "${toSquareNum(fromRow, fromCol)} → ${toSquareNum(toRow, toCol)}"
-        fun compactKey(): Int = (fromRow shl 9) or (fromCol shl 6) or (toRow shl 3) or toCol
+        fun toSquareNotation(): String =
+            "${toSquareNum(fromRow, fromCol)} -> ${toSquareNum(toRow, toCol)}"
     }
 
+    /** แปลง (row, col) เป็นเลขช่อง 1–32 ตามกระดาน GameIndy (บนซ้าย=1, ล่างขวา=32) */
     fun toSquareNum(row: Int, col: Int): Int {
-        val rowFromBottom = 7 - row
-        val darkIdxFromLeft = col / 2
-        val darkIdxFromRight = 3 - darkIdxFromLeft
-        return rowFromBottom * 4 + darkIdxFromRight + 1
+        return row * 4 + (col / 2) + 1
     }
 
+    /** หาตาเดินที่ดีที่สุดให้ผู้เล่น (isPlayerTurn = true) */
     fun findBestMove(
         board: Array<IntArray>,
         isPlayerTurn: Boolean = true,
-        maxDepth: Int = 14,
-        timeLimitMs: Long = 1500L
+        depth: Int = MAX_DEPTH
     ): Move? {
         val rootMoves = getLegalMoves(board, isPlayerTurn)
         if (rootMoves.isEmpty()) return null
-        if (rootMoves.size == 1) return rootMoves[0]
+        if (rootMoves.size == 1) return rootMoves[0].copy(score = evaluate(board))
 
-        if (transTable.size > 400_000) transTable.clear()
-        deadlineMs = System.currentTimeMillis() + timeLimitMs
+        deadlineMs = System.currentTimeMillis() + TIME_LIMIT_MS
         timeUp = false
 
-        var bestMoveSoFar = rootMoves[0]
-        var bestScoreSoFar = 0
-        val orderedMoves = rootMoves.toMutableList()
+        var bestMove = rootMoves[0]
+        var bestScore = if (isPlayerTurn) -INF else INF
+        var orderedMoves = rootMoves
 
-        for (depth in 1..maxDepth) {
+        val maxD = depth.coerceIn(2, MAX_DEPTH)
+        for (curDepth in 2..maxD) {
             if (System.currentTimeMillis() >= deadlineMs) break
 
-            var curBestMove = orderedMoves[0]
-            var curBestScore = if (isPlayerTurn) -INF else INF
+            val scored = mutableListOf<Pair<Move, Int>>()
             var alpha = -INF
             var beta = INF
+            var curBestMove = orderedMoves[0]
+            var curBestScore = if (isPlayerTurn) -INF else INF
+            var aborted = false
 
             for (move in orderedMoves) {
-                val next = applyMove(board, move)
-                val sc = alphaBeta(next, depth - 1, alpha, beta, !isPlayerTurn, 1)
-                if (timeUp) break
+                val nextBoard = applyMove(board, move)
+                val score = alphaBeta(nextBoard, curDepth - 1, alpha, beta, !isPlayerTurn)
+                if (timeUp) {
+                    aborted = true
+                    break
+                }
 
+                scored.add(move to score)
                 if (isPlayerTurn) {
-                    if (sc > curBestScore) {
-                        curBestScore = sc
-                        curBestMove = move.copy(score = sc)
+                    if (score > curBestScore) {
+                        curBestScore = score
+                        curBestMove = move.copy(score = score)
                     }
                     alpha = max(alpha, curBestScore)
                 } else {
-                    if (sc < curBestScore) {
-                        curBestScore = sc
-                        curBestMove = move.copy(score = sc)
+                    if (score < curBestScore) {
+                        curBestScore = score
+                        curBestMove = move.copy(score = score)
                     }
                     beta = min(beta, curBestScore)
                 }
             }
 
-            if (!timeUp) {
-                bestMoveSoFar = curBestMove
-                bestScoreSoFar = curBestScore
-                orderedMoves.sortByDescending { it.compactKey() == bestMoveSoFar.compactKey() }
-                if (abs(bestScoreSoFar) > MATE_SCORE - 100) break
+            if (!aborted) {
+                bestMove = curBestMove
+                bestScore = curBestScore
+                // เรียงตาที่ดีที่สุดขึ้นก่อนในรอบถัดไป เพื่อตัดกิ่ง Alpha-Beta ได้เร็วขึ้นมาก
+                orderedMoves = if (isPlayerTurn) {
+                    scored.sortedByDescending { it.second }.map { it.first }
+                } else {
+                    scored.sortedBy { it.second }.map { it.first }
+                }
+                if (abs(bestScore) >= WIN_SCORE - 50) break
             }
         }
-        return bestMoveSoFar.copy(score = bestScoreSoFar)
+
+        return bestMove.copy(score = bestScore)
     }
 
     private fun alphaBeta(
@@ -111,140 +118,158 @@ object MakhosEngine {
         depth: Int,
         alphaInit: Int,
         betaInit: Int,
-        maximizing: Boolean,
-        ply: Int
+        maximizing: Boolean
     ): Int {
-        if ((ply and 1) == 0 && System.currentTimeMillis() >= deadlineMs) {
+        if (System.currentTimeMillis() >= deadlineMs) {
             timeUp = true
             return 0
         }
 
-        val hash = computeHash(board, maximizing)
-        val tt = transTable[hash]
-        if (tt != null && tt.depth >= depth) {
-            when (tt.flag) {
-                FLAG_EXACT -> return tt.score
-                FLAG_LOWER -> if (tt.score >= betaInit) return tt.score
-                FLAG_UPPER -> if (tt.score <= alphaInit) return tt.score
-            }
-        }
-
         val moves = getLegalMoves(board, maximizing)
         if (moves.isEmpty()) {
-            return if (maximizing) -MATE_SCORE + ply else MATE_SCORE - ply
+            return if (maximizing) -WIN_SCORE - depth else WIN_SCORE + depth
         }
 
-        if (depth <= 0 && !(moves[0].captures.isNotEmpty() && ply < 22)) {
-            return evaluate(board)
-        }
-
-        val ttBestKey = tt?.bestHash ?: -1
-        val sorted = moves.sortedByDescending { m ->
-            var k = 0
-            if (m.compactKey() == ttBestKey) k += 10000
-            k += m.captures.size * 500
-            val piece = board[m.fromRow][m.fromCol]
-            if (piece == P_MAN && m.toRow == 0) k += 400
-            if (piece == O_MAN && m.toRow == 7) k += 400
-            if (m.toCol in 2..5) k += 15
-            k
+        if (depth <= 0) {
+            return quiescence(board, alphaInit, betaInit, maximizing, 4)
         }
 
         var alpha = alphaInit
         var beta = betaInit
-        var bestVal = if (maximizing) -INF else INF
-        var bestKey = -1
 
-        for (move in sorted) {
-            val next = applyMove(board, move)
-            val valScore = alphaBeta(next, depth - 1, alpha, beta, !maximizing, ply + 1)
-            if (timeUp) return 0
-
-            if (maximizing) {
-                if (valScore > bestVal) {
-                    bestVal = valScore
-                    bestKey = move.compactKey()
-                }
-                alpha = max(alpha, bestVal)
-            } else {
-                if (valScore < bestVal) {
-                    bestVal = valScore
-                    bestKey = move.compactKey()
-                }
-                beta = min(beta, bestVal)
+        if (maximizing) {
+            var maxEval = -INF
+            for (move in moves) {
+                val eval = alphaBeta(applyMove(board, move), depth - 1, alpha, beta, false)
+                if (timeUp) return 0
+                if (eval > maxEval) maxEval = eval
+                if (eval > alpha) alpha = eval
+                if (beta <= alpha) break
             }
-            if (beta <= alpha) break
+            return maxEval
+        } else {
+            var minEval = INF
+            for (move in moves) {
+                val eval = alphaBeta(applyMove(board, move), depth - 1, alpha, beta, true)
+                if (timeUp) return 0
+                if (eval < minEval) minEval = eval
+                if (eval < beta) beta = eval
+                if (beta <= alpha) break
+            }
+            return minEval
         }
-
-        val flag = when {
-            bestVal <= alphaInit -> FLAG_UPPER
-            bestVal >= betaInit -> FLAG_LOWER
-            else -> FLAG_EXACT
-        }
-        transTable[hash] = TTEntry(depth, bestVal, flag, bestKey)
-        return bestVal
     }
 
+    /** Quiescence Search: ถ้ายังมีจังหวะกินบังคับค้างอยู่ ให้ค้นต่อจนหมดจังหวะกิน จะได้ไม่ตกหลุมพราง */
+    private fun quiescence(
+        board: Array<IntArray>,
+        alphaInit: Int,
+        betaInit: Int,
+        maximizing: Boolean,
+        qDepth: Int
+    ): Int {
+        if (System.currentTimeMillis() >= deadlineMs) {
+            timeUp = true
+            return 0
+        }
+
+        val standPat = evaluate(board)
+        if (qDepth <= 0) return standPat
+
+        val caps = getCaptureMovesOnly(board, maximizing)
+        if (caps.isEmpty()) return standPat
+
+        var alpha = alphaInit
+        var beta = betaInit
+
+        if (maximizing) {
+            var best = -INF
+            for (move in caps) {
+                val score = quiescence(applyMove(board, move), alpha, beta, false, qDepth - 1)
+                if (timeUp) return 0
+                if (score > best) best = score
+                if (score > alpha) alpha = score
+                if (beta <= alpha) break
+            }
+            return best
+        } else {
+            var best = INF
+            for (move in caps) {
+                val score = quiescence(applyMove(board, move), alpha, beta, true, qDepth - 1)
+                if (timeUp) return 0
+                if (score < best) best = score
+                if (score < beta) beta = score
+                if (beta <= alpha) break
+            }
+            return best
+        }
+    }
+
+    /** ประเมินคะแนนกระดาน (+ ดีสำหรับเรา, - ดีสำหรับคู่แข่ง) */
     private fun evaluate(board: Array<IntArray>): Int {
         var score = 0
-        var pCount = 0
-        var oCount = 0
+        var pTotal = 0
+        var oTotal = 0
 
         for (r in 0..7) {
             for (c in 0..7) {
                 when (board[r][c]) {
                     P_MAN -> {
-                        pCount++
-                        score += 100 + (7 - r) * 8
-                        if (r == 7) score += 20
-                        if (c in 2..5 && r in 2..5) score += 12
-                        if (c == 0 || c == 7) score -= 4
+                        pTotal++
+                        score += 100
+                        score += (7 - r) * 6              // ยิ่งดันสูงใกล้เข้าฮอสยิ่งดี
+                        if (r == 7) score += 14           // กันบ้านแถวหลัง
+                        if (c in 2..5) score += 5         // คุมพื้นที่กลางกระดาน
+                        if (c == 0 || c == 7) score += 2  // ริมกระดานไม่โดนกินง่าย
                     }
                     P_KING -> {
-                        pCount++
-                        score += 360
-                        if (c in 2..5 && r in 2..5) score += 20
+                        pTotal++
+                        score += 340
+                        if (r in 2..5 && c in 2..5) score += 12
                     }
                     O_MAN -> {
-                        oCount++
-                        score -= 100 + r * 8
-                        if (r == 0) score -= 20
-                        if (c in 2..5 && r in 2..5) score -= 12
-                        if (c == 0 || c == 7) score += 4
+                        oTotal++
+                        score -= 100
+                        score -= r * 6
+                        if (r == 0) score -= 14
+                        if (c in 2..5) score -= 5
+                        if (c == 0 || c == 7) score -= 2
                     }
                     O_KING -> {
-                        oCount++
-                        score -= 360
-                        if (c in 2..5 && r in 2..5) score -= 20
+                        oTotal++
+                        score -= 340
+                        if (r in 2..5 && c in 2..5) score -= 12
                     }
                 }
             }
         }
 
-        val pMob = getLegalMoves(board, true).size
-        val oMob = getLegalMoves(board, false).size
-        score += (pMob - oMob) * 3
-
-        if (pCount + oCount <= 6) {
-            score += (pCount - oCount) * 40
+        // โบนัสเล็กน้อยถ้าเป็นฝ่ายได้เปรียบจำนวนตัวในท้ายเกม
+        if (pTotal + oTotal <= 6) {
+            score += (pTotal - oTotal) * 35
         }
         return score
     }
 
-    private fun computeHash(board: Array<IntArray>, maximizing: Boolean): Long {
-        var h = 0L
+    /** คืนค่าเฉพาะตากิน (ถ้ามี) ใช้ใน Quiescence Search */
+    private fun getCaptureMovesOnly(board: Array<IntArray>, isPlayer: Boolean): List<Move> {
+        val captures = mutableListOf<Move>()
         for (r in 0..7) {
             for (c in 0..7) {
                 val p = board[r][c]
-                if (p != EMPTY) {
-                    h = h xor zobrist[r * 8 + c][p + 2]
+                if ((isPlayer && p > 0) || (!isPlayer && p < 0)) {
+                    if (abs(p) == 2) {
+                        findKingCaptures(board, r, c, r, c, isPlayer, emptyList(), captures)
+                    } else {
+                        findManCaptures(board, r, c, r, c, isPlayer, emptyList(), captures)
+                    }
                 }
             }
         }
-        if (maximizing) h = h xor zobristTurn
-        return h
+        return captures.sortedByDescending { it.captures.size }
     }
 
+    /** หาตาเดินที่ถูกกติกาทั้งหมด (ถ้ามีจังหวะกินบังคับคืนเฉพาะตากิน) */
     fun getLegalMoves(board: Array<IntArray>, isPlayer: Boolean): List<Move> {
         val captures = mutableListOf<Move>()
         val normals = mutableListOf<Move>()
@@ -253,7 +278,8 @@ object MakhosEngine {
             for (c in 0..7) {
                 val p = board[r][c]
                 if ((isPlayer && p > 0) || (!isPlayer && p < 0)) {
-                    if (abs(p) == 2) {
+                    val isKing = abs(p) == 2
+                    if (isKing) {
                         findKingCaptures(board, r, c, r, c, isPlayer, emptyList(), captures)
                         if (captures.isEmpty()) findKingNormals(board, r, c, normals)
                     } else {
@@ -263,10 +289,25 @@ object MakhosEngine {
                 }
             }
         }
-        return if (captures.isNotEmpty()) captures else normals
+        return if (captures.isNotEmpty()) {
+            captures.sortedByDescending { it.captures.size }
+        } else {
+            // เรียงตาเดินที่ดันหน้า / คุมกลางขึ้นก่อนเพื่อให้ Alpha-Beta ตัดกิ่งได้ดีขึ้น
+            if (isPlayer) {
+                normals.sortedBy { it.toRow * 2 + abs(it.toCol - 3) }
+            } else {
+                normals.sortedBy { (7 - it.toRow) * 2 + abs(it.toCol - 3) }
+            }
+        }
     }
 
-    private fun findManNormals(board: Array<IntArray>, r: Int, c: Int, isPlayer: Boolean, out: MutableList<Move>) {
+    private fun findManNormals(
+        board: Array<IntArray>,
+        r: Int,
+        c: Int,
+        isPlayer: Boolean,
+        out: MutableList<Move>
+    ) {
         val dr = if (isPlayer) -1 else 1
         for (dc in listOf(-1, 1)) {
             val nr = r + dr
@@ -314,6 +355,7 @@ object MakhosEngine {
                 }
             }
         }
+
         if (!foundMore && captured.isNotEmpty()) {
             out.add(Move(startR, startC, r, c, captured))
         }
@@ -364,13 +406,23 @@ object MakhosEngine {
                         simBoard[nr][nc] = EMPTY
                         simBoard[landR][landC] = simBoard[r][c]
                         simBoard[r][c] = EMPTY
-                        findKingCaptures(simBoard, startR, startC, landR, landC, isPlayer, captured + (nr to nc), out)
+                        findKingCaptures(
+                            simBoard,
+                            startR,
+                            startC,
+                            landR,
+                            landC,
+                            isPlayer,
+                            captured + (nr to nc),
+                            out
+                        )
                         landR += dr
                         landC += dc
                     }
                 }
             }
         }
+
         if (!foundMore && captured.isNotEmpty()) {
             out.add(Move(startR, startC, r, c, captured))
         }
