@@ -5,16 +5,16 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * เอนจินหมากฮอสไทย (Thai Checkers / Makhos) v2.2
- * - ใช้ Iterative Deepening + Alpha-Beta + Move Ordering + Quiescence (เช็กจังหวะกินต่อเนื่อง)
- * - คุมเวลาไม่เกิน 1.5 วินาทีต่อการสแกน เพื่อให้คิดลึกและไม่ค้างบนมือถือ
+ * เอนจินหมากฮอสไทย (Thai Checkers / Makhos) v2.5
+ * - บันทึกเส้นทางซิกแซกทุกจุดเลี้ยว (path) สำหรับตากินต่อเนื่อง
+ * - ใช้ Iterative Deepening + Alpha-Beta + Quiescence (คุมเวลา 1.5 วิ/ตา)
  */
 object MakhosEngine {
 
     const val EMPTY = 0
-    const val P_MAN = 1    // ผู้เล่น (ล่าง -> ขึ้นบน)
+    const val P_MAN = 1
     const val P_KING = 2
-    const val O_MAN = -1   // คู่แข่ง (บน -> ลงล่าง)
+    const val O_MAN = -1
     const val O_KING = -2
 
     private const val INF = 1_000_000
@@ -34,18 +34,17 @@ object MakhosEngine {
         val toRow: Int,
         val toCol: Int,
         val captures: List<Pair<Int, Int>> = emptyList(),
-        val score: Int = 0
+        val score: Int = 0,
+        val path: List<Pair<Int, Int>> = listOf(fromRow to fromCol, toRow to toCol)
     ) {
         fun toSquareNotation(): String =
-            "${toSquareNum(fromRow, fromCol)} -> ${toSquareNum(toRow, toCol)}"
+            path.joinToString(" -> ") { toSquareNum(it.first, it.second).toString() }
     }
 
-    /** แปลง (row, col) เป็นเลขช่อง 1–32 ตามกระดาน GameIndy (บนซ้าย=1, ล่างขวา=32) */
     fun toSquareNum(row: Int, col: Int): Int {
         return row * 4 + (col / 2) + 1
     }
 
-    /** หาตาเดินที่ดีที่สุดให้ผู้เล่น (isPlayerTurn = true) */
     fun findBestMove(
         board: Array<IntArray>,
         isPlayerTurn: Boolean = true,
@@ -100,7 +99,6 @@ object MakhosEngine {
             if (!aborted) {
                 bestMove = curBestMove
                 bestScore = curBestScore
-                // เรียงตาที่ดีที่สุดขึ้นก่อนในรอบถัดไป เพื่อตัดกิ่ง Alpha-Beta ได้เร็วขึ้นมาก
                 orderedMoves = if (isPlayerTurn) {
                     scored.sortedByDescending { it.second }.map { it.first }
                 } else {
@@ -160,7 +158,6 @@ object MakhosEngine {
         }
     }
 
-    /** Quiescence Search: ถ้ายังมีจังหวะกินบังคับค้างอยู่ ให้ค้นต่อจนหมดจังหวะกิน จะได้ไม่ตกหลุมพราง */
     private fun quiescence(
         board: Array<IntArray>,
         alphaInit: Int,
@@ -205,7 +202,6 @@ object MakhosEngine {
         }
     }
 
-    /** ประเมินคะแนนกระดาน (+ ดีสำหรับเรา, - ดีสำหรับคู่แข่ง) */
     private fun evaluate(board: Array<IntArray>): Int {
         var score = 0
         var pTotal = 0
@@ -217,10 +213,10 @@ object MakhosEngine {
                     P_MAN -> {
                         pTotal++
                         score += 100
-                        score += (7 - r) * 6              // ยิ่งดันสูงใกล้เข้าฮอสยิ่งดี
-                        if (r == 7) score += 14           // กันบ้านแถวหลัง
-                        if (c in 2..5) score += 5         // คุมพื้นที่กลางกระดาน
-                        if (c == 0 || c == 7) score += 2  // ริมกระดานไม่โดนกินง่าย
+                        score += (7 - r) * 6
+                        if (r == 7) score += 14
+                        if (c in 2..5) score += 5
+                        if (c == 0 || c == 7) score += 2
                     }
                     P_KING -> {
                         pTotal++
@@ -244,14 +240,12 @@ object MakhosEngine {
             }
         }
 
-        // โบนัสเล็กน้อยถ้าเป็นฝ่ายได้เปรียบจำนวนตัวในท้ายเกม
         if (pTotal + oTotal <= 6) {
             score += (pTotal - oTotal) * 35
         }
         return score
     }
 
-    /** คืนค่าเฉพาะตากิน (ถ้ามี) ใช้ใน Quiescence Search */
     private fun getCaptureMovesOnly(board: Array<IntArray>, isPlayer: Boolean): List<Move> {
         val captures = mutableListOf<Move>()
         for (r in 0..7) {
@@ -259,9 +253,9 @@ object MakhosEngine {
                 val p = board[r][c]
                 if ((isPlayer && p > 0) || (!isPlayer && p < 0)) {
                     if (abs(p) == 2) {
-                        findKingCaptures(board, r, c, r, c, isPlayer, emptyList(), captures)
+                        findKingCaptures(board, r, c, r, c, isPlayer, emptyList(), listOf(r to c), captures)
                     } else {
-                        findManCaptures(board, r, c, r, c, isPlayer, emptyList(), captures)
+                        findManCaptures(board, r, c, r, c, isPlayer, emptyList(), listOf(r to c), captures)
                     }
                 }
             }
@@ -269,7 +263,6 @@ object MakhosEngine {
         return captures.sortedByDescending { it.captures.size }
     }
 
-    /** หาตาเดินที่ถูกกติกาทั้งหมด (ถ้ามีจังหวะกินบังคับคืนเฉพาะตากิน) */
     fun getLegalMoves(board: Array<IntArray>, isPlayer: Boolean): List<Move> {
         val captures = mutableListOf<Move>()
         val normals = mutableListOf<Move>()
@@ -280,10 +273,10 @@ object MakhosEngine {
                 if ((isPlayer && p > 0) || (!isPlayer && p < 0)) {
                     val isKing = abs(p) == 2
                     if (isKing) {
-                        findKingCaptures(board, r, c, r, c, isPlayer, emptyList(), captures)
+                        findKingCaptures(board, r, c, r, c, isPlayer, emptyList(), listOf(r to c), captures)
                         if (captures.isEmpty()) findKingNormals(board, r, c, normals)
                     } else {
-                        findManCaptures(board, r, c, r, c, isPlayer, emptyList(), captures)
+                        findManCaptures(board, r, c, r, c, isPlayer, emptyList(), listOf(r to c), captures)
                         if (captures.isEmpty()) findManNormals(board, r, c, isPlayer, normals)
                     }
                 }
@@ -292,7 +285,6 @@ object MakhosEngine {
         return if (captures.isNotEmpty()) {
             captures.sortedByDescending { it.captures.size }
         } else {
-            // เรียงตาเดินที่ดันหน้า / คุมกลางขึ้นก่อนเพื่อให้ Alpha-Beta ตัดกิ่งได้ดีขึ้น
             if (isPlayer) {
                 normals.sortedBy { it.toRow * 2 + abs(it.toCol - 3) }
             } else {
@@ -313,7 +305,7 @@ object MakhosEngine {
             val nr = r + dr
             val nc = c + dc
             if (inBounds(nr, nc) && board[nr][nc] == EMPTY) {
-                out.add(Move(r, c, nr, nc))
+                out.add(Move(r, c, nr, nc, emptyList(), 0, listOf(r to c, nr to nc)))
             }
         }
     }
@@ -326,6 +318,7 @@ object MakhosEngine {
         c: Int,
         isPlayer: Boolean,
         captured: List<Pair<Int, Int>>,
+        path: List<Pair<Int, Int>>,
         out: MutableList<Move>
     ) {
         val dr = if (isPlayer) -1 else 1
@@ -342,22 +335,23 @@ object MakhosEngine {
                 if (isEnemy && !captured.contains(midR to midC)) {
                     foundMore = true
                     val nextCaptured = captured + (midR to midC)
+                    val nextPath = path + (endR to endC)
                     val promotes = (isPlayer && endR == 0) || (!isPlayer && endR == 7)
                     if (promotes) {
-                        out.add(Move(startR, startC, endR, endC, nextCaptured))
+                        out.add(Move(startR, startC, endR, endC, nextCaptured, 0, nextPath))
                     } else {
                         val simBoard = copyBoard(board)
                         simBoard[midR][midC] = EMPTY
                         simBoard[endR][endC] = simBoard[r][c]
                         simBoard[r][c] = EMPTY
-                        findManCaptures(simBoard, startR, startC, endR, endC, isPlayer, nextCaptured, out)
+                        findManCaptures(simBoard, startR, startC, endR, endC, isPlayer, nextCaptured, nextPath, out)
                     }
                 }
             }
         }
 
         if (!foundMore && captured.isNotEmpty()) {
-            out.add(Move(startR, startC, r, c, captured))
+            out.add(Move(startR, startC, r, c, captured, 0, path))
         }
     }
 
@@ -367,7 +361,7 @@ object MakhosEngine {
             var nr = r + dr
             var nc = c + dc
             while (inBounds(nr, nc) && board[nr][nc] == EMPTY) {
-                out.add(Move(r, c, nr, nc))
+                out.add(Move(r, c, nr, nc, emptyList(), 0, listOf(r to c, nr to nc)))
                 nr += dr
                 nc += dc
             }
@@ -382,6 +376,7 @@ object MakhosEngine {
         c: Int,
         isPlayer: Boolean,
         captured: List<Pair<Int, Int>>,
+        path: List<Pair<Int, Int>>,
         out: MutableList<Move>
     ) {
         val dirs = listOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
@@ -414,6 +409,7 @@ object MakhosEngine {
                             landC,
                             isPlayer,
                             captured + (nr to nc),
+                            path + (landR to landC),
                             out
                         )
                         landR += dr
@@ -424,7 +420,7 @@ object MakhosEngine {
         }
 
         if (!foundMore && captured.isNotEmpty()) {
-            out.add(Move(startR, startC, r, c, captured))
+            out.add(Move(startR, startC, r, c, captured, 0, path))
         }
     }
 
