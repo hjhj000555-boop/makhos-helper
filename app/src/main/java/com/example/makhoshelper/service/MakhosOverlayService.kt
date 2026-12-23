@@ -20,6 +20,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
 import com.example.makhoshelper.engine.MakhosEngine
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -251,6 +253,34 @@ class MakhosOverlayService : AccessibilityService() {
         }, 200L)
     }
 
+    private fun estimateBoardBg(
+        bitmap: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float
+    ): Triple<Int, Int, Int> {
+        val medR = ArrayList<Int>(32)
+        val medG = ArrayList<Int>(32)
+        val medB = ArrayList<Int>(32)
+        for (r in 0..7) for (c in 0..7) {
+            if ((r + c) % 2 != 1) continue
+            val x0 = (boardLeft + c * cellW).toInt().coerceIn(0, bitmap.width - 1)
+            val y0 = (boardTop + r * cellH).toInt().coerceIn(0, bitmap.height - 1)
+            val x1 = (boardLeft + (c + 1) * cellW).toInt().coerceIn(x0 + 1, bitmap.width)
+            val y1 = (boardTop + (r + 1) * cellH).toInt().coerceIn(y0 + 1, bitmap.height)
+            val w = x1 - x0
+            val h = y1 - y0
+            val px = bitmap.getPixel(x0 + w / 2, y0 + h / 2)
+            medR.add(Color.red(px))
+            medG.add(Color.green(px))
+            medB.add(Color.blue(px))
+        }
+        medR.sort(); medG.sort(); medB.sort()
+        val mid = medR.size / 2
+        return Triple(medR[mid], medG[mid], medB[mid])
+    }
+
     private fun analyzeScreenshot(bitmap: Bitmap) {
         val w = bitmap.width.toFloat()
         val h = bitmap.height.toFloat()
@@ -262,6 +292,8 @@ class MakhosOverlayService : AccessibilityService() {
         val cellW = boardW / 8f
         val cellH = boardH / 8f
 
+        val (bgR, bgG, bgB) = estimateBoardBg(bitmap, boardLeft, boardTop, cellW, cellH)
+        val myOrange = playerOrange == true
         val board = Array(8) { IntArray(8) }
         var seen = 0
         for (r in 0..7) for (c in 0..7) {
@@ -270,9 +302,9 @@ class MakhosOverlayService : AccessibilityService() {
             val y0 = (boardTop + r * cellH).toInt().coerceIn(0, bitmap.height - 1)
             val x1 = (boardLeft + (c + 1) * cellW).toInt().coerceIn(x0 + 1, bitmap.width)
             val y1 = (boardTop + (r + 1) * cellH).toInt().coerceIn(y0 + 1, bitmap.height)
-            val piece = classifyCell(bitmap, x0, y0, x1, y1)
+            val piece = classifyCell(bitmap, x0, y0, x1, y1, bgR, bgG, bgB, myOrange)
             if (piece != 0) {
-                board[r][c] = if (playerOrange == true) piece else -piece
+                board[r][c] = piece
                 seen++
             }
         }
@@ -309,7 +341,12 @@ class MakhosOverlayService : AccessibilityService() {
         )
     }
 
-    private fun classifyCell(b: Bitmap, x0: Int, y0: Int, x1: Int, y1: Int): Int {
+    // Detects occupancy via auto-estimated board wood RGB, then separates our default cap
+    // (Orange or White) from ANY of the other 20 skins in GameIndy.
+    private fun classifyCell(
+        b: Bitmap, x0: Int, y0: Int, x1: Int, y1: Int,
+        bgR: Int, bgG: Int, bgB: Int, myOrange: Boolean
+    ): Int {
         val w = x1 - x0
         val h = y1 - y0
         if (w < 4 || h < 4) return 0
@@ -317,8 +354,20 @@ class MakhosOverlayService : AccessibilityService() {
         val ix1 = x1 - (w * 0.14f).toInt()
         val iy0 = y0 + (h * 0.14f).toInt()
         val iy1 = y1 - (h * 0.14f).toInt()
+        val bx0 = x0 + (w * 0.18f).toInt()
+        val bx1 = x1 - (w * 0.18f).toInt()
+        val by0 = y0 + (h * 0.18f).toInt()
+        val by1 = y1 - (h * 0.18f).toInt()
+        val cx0 = x0 + (w * 0.28f).toInt()
+        val cx1 = x1 - (w * 0.28f).toInt()
+        val cy0 = y0 + (h * 0.28f).toInt()
+        val cy1 = y1 - (h * 0.28f).toInt()
+
         var total = 0
         var white = 0
+        var teal = 0
+        var bgTot = 0
+        var bgDiff = 0
         var innerTotal = 0
         var innerDark = 0
         var innerDarkLeft = 0
@@ -326,8 +375,10 @@ class MakhosOverlayService : AccessibilityService() {
         var centerN = 0
         var centerSum = 0.0
         var centerSq = 0.0
+        var centerSatSum = 0.0
         val stepX = maxOf(1, w / 42)
         val stepY = maxOf(1, h / 42)
+
         for (y in y0 until y1 step stepY) for (x in x0 until x1 step stepX) {
             val color = b.getPixel(x, y)
             val r = Color.red(color)
@@ -335,6 +386,13 @@ class MakhosOverlayService : AccessibilityService() {
             val bl = Color.blue(color)
             total++
             if (abs(r - g) < 20 && bl > 120) white++
+            val mx = max(r, max(g, bl))
+            val mn = min(r, min(g, bl))
+            if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) teal++
+            if (x in bx0 until bx1 && y in by0 until by1) {
+                bgTot++
+                if (abs(r - bgR) + abs(g - bgG) + abs(bl - bgB) > 65) bgDiff++
+            }
             if (x in ix0 until ix1 && y in iy0 until iy1) {
                 innerTotal++
                 if (r < 75 && g < 75 && bl < 75) {
@@ -342,34 +400,44 @@ class MakhosOverlayService : AccessibilityService() {
                     if (x < x0 + w / 2) innerDarkLeft++ else innerDarkRight++
                 }
             }
-            if (x in (x0 + w / 4)..(x0 + 3 * w / 4) &&
-                y in (y0 + h / 4)..(y0 + 3 * h / 4)
-            ) {
+            if (x in cx0..cx1 && y in cy0..cy1) {
                 centerN++
                 centerSum += r
                 centerSq += r.toDouble() * r
+                centerSatSum += (mx - mn)
             }
         }
-        if (total < 2 || innerTotal < 2 || centerN == 0) return 0
+        if (total < 2 || bgTot < 2 || innerTotal < 2 || centerN == 0) return 0
+        val bgDiffPct = bgDiff * 100f / bgTot
+        if (bgDiffPct < 40f) return 0
+
         val half = innerTotal / 2f
         val mean = centerSum / centerN
         val stdR = sqrt(maxOf(0.0, centerSq / centerN - mean * mean))
+        val centerSatAvg = centerSatSum / centerN
         val whitePct = white * 100f / total
+        val tealPct = teal * 100f / total
         val darkPct = innerDark * 100f / innerTotal
         val darkLeftPct = innerDarkLeft * 100f / half
         val darkRightPct = innerDarkRight * 100f / half
 
-        val whitePiece = whitePct > 15f
-        val orange = !whitePiece && stdR > 42.0
-        val whiteKing = whitePiece && (darkLeftPct > 17.5f || darkPct > 15.0f)
-        val orangeKing = orange && (darkPct > 8.5f || darkLeftPct - darkRightPct > 4.0f)
+        val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
+        val isDefaultWhite = whitePct >= 15f && tealPct < 2.0f && centerSatAvg < 28.0
+        val orangeKing = darkPct > 8.5f || (darkLeftPct - darkRightPct) > 4.0f
+        val whiteKing = darkLeftPct > 17.5f || darkPct > 15.0f
 
-        return when {
-            whiteKing -> MakhosEngine.O_KING
-            whitePiece -> MakhosEngine.O_MAN
-            orangeKing -> MakhosEngine.P_KING
-            orange -> MakhosEngine.P_MAN
-            else -> 0
+        return if (myOrange) {
+            if (isDefaultOrange) {
+                if (orangeKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
+            } else {
+                if (whiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+            }
+        } else {
+            if (isDefaultWhite) {
+                if (whiteKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
+            } else {
+                if (orangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+            }
         }
     }
 
@@ -447,76 +515,4 @@ class MakhosOverlayService : AccessibilityService() {
 
         private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.YELLOW
-            style = Paint.Style.STROKE
-            strokeWidth = dp(4).toFloat()
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.GREEN
-            style = Paint.Style.STROKE
-            strokeWidth = dp(3).toFloat()
-        }
-        private val blue = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(25, 110, 255)
-            style = Paint.Style.FILL
-        }
-        private val whiteText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textAlign = Paint.Align.CENTER
-            textSize = dp(13).toFloat()
-            isFakeBoldText = true
-        }
-
-        fun setMove(
-            points: List<Pair<Int, Int>>,
-            boardLeft: Float,
-            boardTop: Float,
-            cw: Float,
-            ch: Float
-        ) {
-            route = points.toList()
-            left = boardLeft; top = boardTop; cellW = cw; cellH = ch
-            invalidate()
-        }
-
-        fun clear() {
-            route = emptyList()
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            if (route.size < 2) return
-            getLocationOnScreen(location)
-            canvas.save()
-            canvas.translate(-location[0].toFloat(), -location[1].toFloat())
-
-            val path = Path()
-            val first = route.first()
-            val fx = left + (first.second + 0.5f) * cellW
-            val fy = top + (first.first + 0.5f) * cellH
-            path.moveTo(fx, fy)
-            for (i in 1 until route.size) {
-                val p = route[i]
-                path.lineTo(left + (p.second + 0.5f) * cellW, top + (p.first + 0.5f) * cellH)
-            }
-            canvas.drawPath(path, line)
-            val last = route.last()
-            canvas.drawCircle(fx, fy, minOf(cellW, cellH) * 0.38f, ring)
-            val ex = left + (last.second + 0.5f) * cellW
-            val ey = top + (last.first + 0.5f) * cellH
-            canvas.drawCircle(ex, ey, minOf(cellW, cellH) * 0.38f, ring)
-
-            if (route.size > 2) for (i in 1 until route.size) {
-                val p = route[i]
-                val x = left + (p.second + 0.5f) * cellW
-                val y = top + (p.first + 0.5f) * cellH
-                val radius = minOf(cellW, cellH) * 0.16f
-                canvas.drawCircle(x, y, radius, blue)
-                canvas.drawText(i.toString(), x, y + whiteText.textSize * 0.35f, whiteText)
-            }
-            canvas.restore()
-        }
-    }
-}
+            style = Paint.Style.ST
