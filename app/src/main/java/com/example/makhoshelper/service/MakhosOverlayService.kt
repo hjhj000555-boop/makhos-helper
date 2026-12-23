@@ -396,8 +396,11 @@ class MakhosOverlayService : AccessibilityService() {
         var total = 0
         var white = 0
         var teal = 0
-        var tealYCount = 0
-        var tealYSum = 0.0
+        var capCount = 0
+        var tlCap = 0
+        var trCap = 0
+        var blCap = 0
+        var brCap = 0
         var bgTot = 0
         var bgDiff = 0
         var innerTotal = 0
@@ -421,14 +424,20 @@ class MakhosOverlayService : AccessibilityService() {
             val mx = max(r, max(g, bl))
             val mn = min(r, min(g, bl))
             val isTeal = bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25
-            if (isTeal) {
-                teal++
-                if (x in (x0 + (w * 0.10f).toInt()) until (x1 - (w * 0.10f).toInt()) &&
-                    y in (y0 + (h * 0.10f).toInt()) until (y1 - (h * 0.10f).toInt())
-                ) {
-                    tealYCount++
-                    tealYSum += (y - y0).toDouble() / h
-                }
+            val isOr = r > 155 && g in 55..155 && bl < 105 && (r - bl) > 70
+            val isRing = r > 150 && g > 145 && bl > 130 && abs(r - bl) < 40
+            if (isTeal) teal++
+            if ((isOr || isRing || isTeal) &&
+                abs(r - bgR) + abs(g - bgG) + abs(bl - bgB) > 55 &&
+                x in (x0 + 3) until (x1 - 3) && y in (y0 + 3) until (y1 - 3)
+            ) {
+                capCount++
+                val fx = (x - x0).toFloat() / w
+                val fy = (y - y0).toFloat() / h
+                if (fx < 0.30f && fy < 0.35f) tlCap++
+                if (fx > 0.70f && fy < 0.35f) trCap++
+                if (fx < 0.30f && fy > 0.65f) blCap++
+                if (fx > 0.70f && fy > 0.65f) brCap++
             }
             if (x in bx0 until bx1 && y in by0 until by1) {
                 bgTot++
@@ -458,15 +467,15 @@ class MakhosOverlayService : AccessibilityService() {
         val centerSatAvg = centerSatSum / centerN
         val whitePct = white * 100f / total
         val tealPct = teal * 100f / total
-        val tealYAvg = if (tealYCount > 0) tealYSum / tealYCount else 0.0
         val darkPct = innerDark * 100f / innerTotal
         val darkLeftPct = innerDarkLeft * 100f / half
         val darkRightPct = innerDarkRight * 100f / half
+        val diagCapPct = if (capCount > 10) ((tlCap - trCap) + (brCap - blCap)) * 100f / capCount else 0f
 
         val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
         val isDefaultWhite = whitePct >= 15f && tealPct < 2.0f && centerSatAvg < 28.0
-        val orangeKing = (tealYCount > 0 && tealYAvg >= 0.46) ||
-            darkPct > 8.5f || (darkLeftPct - darkRightPct) > 4.0f
+        val orangeKing = diagCapPct >= 5.0f ||
+            darkPct > 10.0f || (darkLeftPct - darkRightPct) > 5.0f
         val whiteKing = darkPct > 20.0f || (darkLeftPct - darkRightPct) > 6.0f
 
         return if (myOrange) {
