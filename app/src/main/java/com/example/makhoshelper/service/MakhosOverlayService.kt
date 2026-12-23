@@ -252,8 +252,7 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }, 200L)
     }
-
-    private fun estimateBoardBg(
+        private fun estimateBoardBg(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -276,7 +275,9 @@ class MakhosOverlayService : AccessibilityService() {
             medG.add(Color.green(px))
             medB.add(Color.blue(px))
         }
-        medR.sort(); medG.sort(); medB.sort()
+        medR.sort()
+        medG.sort()
+        medB.sort()
         val mid = medR.size / 2
         return Triple(medR[mid], medG[mid], medB[mid])
     }
@@ -341,11 +342,16 @@ class MakhosOverlayService : AccessibilityService() {
         )
     }
 
-    // Detects occupancy via auto-estimated board wood RGB, then separates our default cap
-    // (Orange or White) from ANY of the other 20 skins in GameIndy.
     private fun classifyCell(
-        b: Bitmap, x0: Int, y0: Int, x1: Int, y1: Int,
-        bgR: Int, bgG: Int, bgB: Int, myOrange: Boolean
+        b: Bitmap,
+        x0: Int,
+        y0: Int,
+        x1: Int,
+        y1: Int,
+        bgR: Int,
+        bgG: Int,
+        bgB: Int,
+        myOrange: Boolean
     ): Int {
         val w = x1 - x0
         val h = y1 - y0
@@ -515,4 +521,79 @@ class MakhosOverlayService : AccessibilityService() {
 
         private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.YELLOW
-            style = Paint.Style.ST
+            style = Paint.Style.STROKE
+            strokeWidth = dp(4).toFloat()
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.GREEN
+            style = Paint.Style.STROKE
+            strokeWidth = dp(3).toFloat()
+        }
+        private val blue = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(25, 110, 255)
+            style = Paint.Style.FILL
+        }
+        private val whiteText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = dp(13).toFloat()
+            isFakeBoldText = true
+        }
+
+        fun setMove(
+            points: List<Pair<Int, Int>>,
+            boardLeft: Float,
+            boardTop: Float,
+            cw: Float,
+            ch: Float
+        ) {
+            route = points.toList()
+            left = boardLeft
+            top = boardTop
+            cellW = cw
+            cellH = ch
+            invalidate()
+        }
+
+        fun clear() {
+            route = emptyList()
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (route.size < 2) return
+            getLocationOnScreen(location)
+            canvas.save()
+            canvas.translate(-location[0].toFloat(), -location[1].toFloat())
+
+            val path = Path()
+            val first = route.first()
+            val fx = left + (first.second + 0.5f) * cellW
+            val fy = top + (first.first + 0.5f) * cellH
+            path.moveTo(fx, fy)
+            for (i in 1 until route.size) {
+                val p = route[i]
+                path.lineTo(left + (p.second + 0.5f) * cellW, top + (p.first + 0.5f) * cellH)
+            }
+            canvas.drawPath(path, line)
+            val last = route.last()
+            canvas.drawCircle(fx, fy, minOf(cellW, cellH) * 0.38f, ring)
+            val ex = left + (last.second + 0.5f) * cellW
+            val ey = top + (last.first + 0.5f) * cellH
+            canvas.drawCircle(ex, ey, minOf(cellW, cellH) * 0.38f, ring)
+
+            if (route.size > 2) for (i in 1 until route.size) {
+                val p = route[i]
+                val x = left + (p.second + 0.5f) * cellW
+                val y = top + (p.first + 0.5f) * cellH
+                val radius = minOf(cellW, cellH) * 0.16f
+                canvas.drawCircle(x, y, radius, blue)
+                canvas.drawText(i.toString(), x, y + whiteText.textSize * 0.35f, whiteText)
+            }
+            canvas.restore()
+        }
+    }
+}
