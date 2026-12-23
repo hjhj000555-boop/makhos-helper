@@ -27,13 +27,16 @@ class MakhosOverlayService : AccessibilityService() {
     private var arrowOverlayView: MoveArrowView? = null
     private var hintBadgeView: TextView? = null
     private var scanButtonView: Button? = null
+    private var sideButtonView: Button? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
 
     private var isScanning = false
 
-    // 0=empty, 1=white man, 2=orange man, 3=white king, 4=orange king
+    // null = ออโต้, true = ล็อกฝั่งส้ม, false = ล็อกฝั่งขาว
+    private var forcedPlayerIsOrange: Boolean? = null
+
     private companion object {
         const val RAW_EMPTY = 0
         const val RAW_WHITE_MAN = 1
@@ -79,7 +82,7 @@ class MakhosOverlayService : AccessibilityService() {
             y = 140
         }
         hintBadgeView = TextView(this).apply {
-            text = "Makhos Helper v2.3 (รองรับฮอส)"
+            text = "Makhos Helper v2.4 (กดปุ่มสีเพื่อล็อกฝั่ง)"
             textSize = 14f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.argb(220, 18, 18, 18))
@@ -87,6 +90,36 @@ class MakhosOverlayService : AccessibilityService() {
         }
         windowManager.addView(hintBadgeView, badgeParams)
 
+        // ปุ่มล็อกสีฝั่งเรา (อยู่เหนือปุ่มสแกน)
+        val sideParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            x = 24
+            y = 370
+        }
+        sideButtonView = Button(this).apply {
+            text = "สี:ออโต้"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#444444"))
+            setPadding(28, 12, 28, 12)
+            setOnClickListener {
+                forcedPlayerIsOrange = when (forcedPlayerIsOrange) {
+                    null -> true
+                    true -> false
+                    false -> null
+                }
+                updateSideButtonUI()
+            }
+        }
+        windowManager.addView(sideButtonView, sideParams)
+
+        // ปุ่มสแกน
         val btnParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -107,6 +140,28 @@ class MakhosOverlayService : AccessibilityService() {
             setOnClickListener { triggerScan() }
         }
         windowManager.addView(scanButtonView, btnParams)
+    }
+
+    private fun updateSideButtonUI() {
+        sideButtonView?.apply {
+            when (forcedPlayerIsOrange) {
+                true -> {
+                    text = "เรา:ส้ม"
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.parseColor("#E65100"))
+                }
+                false -> {
+                    text = "เรา:ขาว"
+                    setTextColor(Color.BLACK)
+                    setBackgroundColor(Color.parseColor("#EEEEEE"))
+                }
+                null -> {
+                    text = "สี:ออโต้"
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.parseColor("#444444"))
+                }
+            }
+        }
     }
 
     private fun triggerScan() {
@@ -170,24 +225,26 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
 
-        // ตรวจอัตโนมัติว่าแถวล่าง (เรา) ใช้ฝาส้มหรือฝาขาว
-        var botOrange = 0
-        var botWhite = 0
-        var topOrange = 0
-        var topWhite = 0
-        for (r in 0..7) {
-            for (c in 0..7) {
-                when (raw[r][c]) {
-                    RAW_ORANGE_MAN, RAW_ORANGE_KING -> {
-                        if (r >= 5) botOrange++ else if (r <= 2) topOrange++
-                    }
-                    RAW_WHITE_MAN, RAW_WHITE_KING -> {
-                        if (r >= 5) botWhite++ else if (r <= 2) topWhite++
+        // ถ้าผู้ใช้ล็อกสีไว้ ให้ใช้สีนั้นเลย 100% | ถ้าเป็นออโต้ให้เดาจากแถวล่าง
+        val playerIsOrange = forcedPlayerIsOrange ?: run {
+            var botOrange = 0
+            var botWhite = 0
+            var topOrange = 0
+            var topWhite = 0
+            for (r in 0..7) {
+                for (c in 0..7) {
+                    when (raw[r][c]) {
+                        RAW_ORANGE_MAN, RAW_ORANGE_KING -> {
+                            if (r >= 5) botOrange++ else if (r <= 2) topOrange++
+                        }
+                        RAW_WHITE_MAN, RAW_WHITE_KING -> {
+                            if (r >= 5) botWhite++ else if (r <= 2) topWhite++
+                        }
                     }
                 }
             }
+            (botOrange - topOrange) >= (botWhite - topWhite)
         }
-        val playerIsOrange = (botOrange - topOrange) >= (botWhite - topWhite)
 
         val board = Array(8) { IntArray(8) }
         var pCount = 0
@@ -259,9 +316,7 @@ class MakhosOverlayService : AccessibilityService() {
         return row * 4 + (col / 2) + 1
     }
 
-    /** แยกทั้งเบี้ย และฮอส (ฝาซ้อน 2 ชั้นเยื้องซ้าย) จากค่าสีและสัดส่วนเงาดำขอบฝา */
     private fun classifyRawSquare(bmp: Bitmap, cx: Float, cy: Float, cell: Float): Int {
-        // 1) วัดบริเวณกลางช่องเพื่อหาว่าเป็น ฝาขาว / ฝาส้ม / ว่าง
         val cRad = (cell * 0.24f).toInt().coerceAtLeast(4)
         var sumR = 0.0
         var sumG = 0.0
@@ -294,7 +349,6 @@ class MakhosOverlayService : AccessibilityService() {
         val varR = (sumR2 / cCount) - (meanR * meanR)
         val stdR = sqrt(varR.coerceAtLeast(0.0))
 
-        // 2) วัดสัดส่วนพิกเซลสีขาว และเงาดำขอบฝา (ซ้าย vs ขวา) เต็มช่อง เพื่อจับตัวฮอส
         val fx0 = (cx - 0.46f * cell).toInt().coerceAtLeast(0)
         val fx1 = (cx + 0.46f * cell).toInt().coerceAtMost(bmp.width - 1)
         val fy0 = (cy - 0.46f * cell).toInt().coerceAtLeast(0)
@@ -339,11 +393,9 @@ class MakhosOverlayService : AccessibilityService() {
         val darkLeftPct = if (leftPx > 0) (darkLeft * 100.0) / leftPx else 0.0
         val darkRightPct = if (rightPx > 0) (darkRight * 100.0) / rightPx else 0.0
 
-        // ฝาขาว: whitePct ประมาณ 30% | ฮอสขาวมีเงาดำซ้าย ~26.7% (เบี้ยปกติ ~10.5%)
         if (whitePct > 15.0) {
             return if (darkLeftPct > 17.5 || darkPct > 15.0) RAW_WHITE_KING else RAW_WHITE_MAN
         }
-        // ฝาส้ม: stdR สูง (> 42) | ฮอสส้มมีฝาซ้อนซ้าย เงาดำซ้ายสูงกว่าขวาชัด
         if (stdR > 42.0) {
             return if (darkPct > 5.5 || (darkLeftPct - darkRightPct) > 3.0) RAW_ORANGE_KING else RAW_ORANGE_MAN
         }
@@ -368,6 +420,7 @@ class MakhosOverlayService : AccessibilityService() {
         arrowOverlayView?.let { windowManager.removeView(it) }
         hintBadgeView?.let { windowManager.removeView(it) }
         scanButtonView?.let { windowManager.removeView(it) }
+        sideButtonView?.let { windowManager.removeView(it) }
     }
 
     private class MoveArrowView(service: AccessibilityService) : View(service) {
