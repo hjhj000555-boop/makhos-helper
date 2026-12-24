@@ -23,6 +23,11 @@ object FreedUciEngine {
     }
 
     @Synchronized
+    fun warmup(): Boolean {
+        return ensureStarted()
+    }
+
+    @Synchronized
     fun shutdown() {
         try {
             writer?.write("quit\n")
@@ -97,9 +102,10 @@ object FreedUciEngine {
                 return false
             }
 
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val cores = Runtime.getRuntime().availableProcessors()
+            val threads = (cores - 2).coerceIn(2, 6)
             setOpt(w, "Threads", threads.toString())
-            setOpt(w, "Hash", "64")
+            setOpt(w, "Hash", "128")
             if (bookFile != null) {
                 setOpt(w, "BookFile", bookFile.absolutePath)
                 setOpt(w, "BookMode", "sharp")
@@ -135,7 +141,7 @@ object FreedUciEngine {
                 return false
             }
             initialized = true
-            Log.i(TAG, "Freed V2 UCI ready (threads=$threads, book=${bookFile != null}, nnue=${nnueFile != null})")
+            Log.i(TAG, "Freed V2 UCI ready (threads=$threads, hash=128MB, book=${bookFile != null}, nnue=${nnueFile != null})")
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start Freed UCI", e)
