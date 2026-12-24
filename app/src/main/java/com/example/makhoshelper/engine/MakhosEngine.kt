@@ -64,6 +64,8 @@ object MakhosEngine {
     private var nodes = 0
     private var deadline = 0L
     private var repLow = MAXPLY
+    private var rootSide = 0
+    private var rootAhead = false
 
     private object Timeout : RuntimeException()
 
@@ -232,7 +234,9 @@ object MakhosEngine {
             val sign = if (material > 0) 1 else -1
             val strongKings = if (sign > 0) pk else ek
             val weakAll = if (sign > 0) eAll else pAll
-            var chase = (14 - total) * 16
+            val strongAll = if (sign > 0) pAll else eAll
+            // Preserve own pieces when ahead: discourage 1-for-1 trades, reward hunting weak side
+            var chase = (14 - Integer.bitCount(weakAll)) * 18 + Integer.bitCount(strongAll) * 35
             if (strongKings != 0) {
                 var w = weakAll
                 while (w != 0) {
@@ -312,7 +316,10 @@ object MakhosEngine {
         val h = hash(mm, mk, om, ok, side)
         var i = ply - 2
         while (i >= 0) {
-            if (line[i] == h) { repLow = minOf(repLow, i); return 0 }
+            if (line[i] == h) {
+                repLow = minOf(repLow, i)
+                return if (rootAhead) (if (side == rootSide) -150 else 150) else 0
+            }
             i -= 2
         }
 
@@ -426,6 +433,9 @@ object MakhosEngine {
         val n = cnt[0]
         if (n == 0) return null
 
+        rootSide = side
+        rootAhead = (100 * (Integer.bitCount(mm) - Integer.bitCount(om)) +
+            320 * (Integer.bitCount(mk) - Integer.bitCount(ok))) > 0
         val total = Integer.bitCount(pm or pk or em or ek)
         if (total >= 16) played.clear()
         val start = System.currentTimeMillis()
@@ -462,7 +472,7 @@ object MakhosEngine {
                         var v = if (j == 0) child(mm, mk, om, ok, side, m, c, d - 1, alpha, hi, 0, 0)
                         else child(mm, mk, om, ok, side, m, c, d - 1, alpha, alpha + 1, 0, 0)
                         if (j > 0 && v > alpha && v < hi) v = child(mm, mk, om, ok, side, m, c, d - 1, alpha, hi, 0, 0)
-                        if (v > 0 && v < MATE) v -= 40 * (played[after(mm, mk, om, ok, side, m, c)] ?: 0)
+                        if (c == 0 && v > 0 && v < MATE) v -= 15 * (played[after(mm, mk, om, ok, side, m, c)] ?: 0)
                         if (v > top) { top = v; topI = i }
                         if (v > alpha) alpha = v
                         if (alpha >= hi) break
