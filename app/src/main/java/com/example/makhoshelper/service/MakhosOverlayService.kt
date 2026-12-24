@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
 import android.widget.Toast
 import com.example.makhoshelper.engine.MakhosEngine
+import com.example.makhoshelper.engine.FreedUciEngine
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -46,6 +47,7 @@ class MakhosOverlayService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        FreedUciEngine.init(this)
         createOverlays()
         showToast("พร้อมทำงาน · เลือกสีก่อนสแกน")
     }
@@ -170,7 +172,8 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
     }
-        private fun updateColorButton() {
+
+    private fun updateColorButton() {
         val b = colorButton ?: return
         when (playerOrange) {
             null -> {
@@ -221,8 +224,7 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun scanBoard() {
+        private fun scanBoard() {
         if (playerOrange == null) {
             showToast("เลือกสีก่อน!")
             return
@@ -315,7 +317,8 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
 
-        val move = MakhosEngine.findBestMove(board, isPlayerTurn = true)
+        val move = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = 4500L)
+            ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
         if (move == null) {
             updateNumbers("--", "--")
             showToast("ไม่มีตาเดินที่ถูกกติกา")
@@ -330,7 +333,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         updateNumbers(fromNum, destNums)
     }
-        // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
+
+    // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
     private val T_OM = intArrayOf(
         0x9C5D3D, 0x9E6040, 0xA4643F, 0xAD673A, 0xAF683A, 0xA86F44, 0xA16F48, 0xA2724C,
         0xA66544, 0xB16E47, 0xBE7948, 0xCA8E5D, 0xCA905E, 0xBD804D, 0xAE7548, 0xA97951,
@@ -422,8 +426,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return out
     }
-
-    private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
+        private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
         var meanP = 0f
         var meanT = 0f
         for (i in 0 until 64) {
@@ -621,6 +624,7 @@ class MakhosOverlayService : AccessibilityService() {
         colorButton = null
         fromPill = null
         toPill = null
+        FreedUciEngine.shutdown()
         worker.shutdownNow()
     }
 }
