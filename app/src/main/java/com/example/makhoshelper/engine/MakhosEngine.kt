@@ -6,7 +6,7 @@ object MakhosEngine {
     const val P_KING = 2
     const val O_MAN = -1
     const val O_KING = -2
-    const val MAX_DEPTH = 40
+    const val MAX_DEPTH = 60
     const val MATE = 29000
 
     data class Move(
@@ -14,20 +14,20 @@ object MakhosEngine {
         val captures: List<Pair<Int, Int>>, val score: Int, val path: List<Pair<Int, Int>>
     )
 
+    fun toSquareNum(r: Int, c: Int): Int = r * 4 + c / 2 + 1
+
     private const val WIN = 30000
     private const val INF = 32000
-    private const val MAXPLY = 96
+    private const val MAXPLY = 120
     private const val MAXM = 96
-    private const val TTN = 1 shl 19
+    // 4,194,304 entries (~84 MB RAM) — 8x larger than before, safe on Android 12
+    private const val TTN = 1 shl 22
     private const val EXACT = 1
     private const val LOWER = 2
     private const val UPPER = 3
 
     private fun row(s: Int) = s / 4
     private fun col(s: Int) = (s % 4) * 2 + if ((s / 4) % 2 == 0) 1 else 0
-
-    // GameIndy numbering: 1..32 from bottom-right (row 7, col 6) to top-left (row 0, col 1).
-    fun toSquareNum(r: Int, c: Int): Int = (7 - r) * 4 + (7 - c) / 2 + 1
 
     // directions: 0 up-left, 1 up-right, 2 down-left, 3 down-right
     private val NEXT = Array(4) { d ->
@@ -38,7 +38,7 @@ object MakhosEngine {
         }
     }
 
-    private val rnd = java.util.Random(20261223L)
+    private val rnd = java.util.Random(20261224L)
     private val Z = Array(4) { LongArray(32) { rnd.nextLong() } }
     private val ZSIDE = rnd.nextLong()
 
@@ -99,7 +99,10 @@ object MakhosEngine {
     }
 
     // Captured pieces stay on the board as blockers until the whole move ends.
-    private fun jumps(ply: Int, from: Int, s: Int, king: Boolean, side: Int, opp: Int, occ: Int, cap: Int, len: Int) {
+    private fun jumps(
+        ply: Int, from: Int, s: Int, king: Boolean, side: Int,
+        opp: Int, occ: Int, cap: Int, len: Int
+    ) {
         var found = false
         val d0 = if (king || side == 0) 0 else 2
         val d1 = if (king || side == 1) 3 else 1
@@ -119,7 +122,10 @@ object MakhosEngine {
         if (!found && cap != 0) add(ply, from, s, cap, minOf(len, 16))
     }
 
-    private fun generate(ply: Int, mm: Int, mk: Int, om: Int, ok: Int, side: Int, capturesOnly: Boolean) {
+    private fun generate(
+        ply: Int, mm: Int, mk: Int, om: Int, ok: Int,
+        side: Int, capturesOnly: Boolean
+    ) {
         cnt[ply] = 0
         val occ = mm or mk or om or ok
         var b = mm or mk
@@ -147,65 +153,105 @@ object MakhosEngine {
             }
         }
     }
-
-    private fun evaluate(mm: Int, mk: Int, om: Int, ok: Int, side: Int): Int {
+        private fun evaluate(mm: Int, mk: Int, om: Int, ok: Int, side: Int): Int {
         val pm = if (side == 0) mm else om
         val pk = if (side == 0) mk else ok
         val em = if (side == 0) om else mm
         val ek = if (side == 0) ok else mk
-        val total = Integer.bitCount(pm or pk or em or ek)
-        val end = total <= 8
+        val pAll = pm or pk
+        val eAll = em or ek
+        val occ = pAll or eAll
+        val total = Integer.bitCount(occ)
+        val end = total <= 10
+
+        val kingVal = if (end) 340 else 310
         val material = 100 * (Integer.bitCount(pm) - Integer.bitCount(em)) +
-            300 * (Integer.bitCount(pk) - Integer.bitCount(ek))
+            kingVal * (Integer.bitCount(pk) - Integer.bitCount(ek))
         var score = material
-        val occ = pm or pk or em or ek
+
         var b = occ
         while (b != 0) {
             val s = Integer.numberOfTrailingZeros(b)
             b = b and (b - 1)
             val bit = 1 shl s
-            val mine = ((pm or pk) and bit) != 0
+            val mine = (pAll and bit) != 0
+            val isKing = ((pk or ek) and bit) != 0
             val r = row(s)
             val c = col(s)
             var v = 0
-            if (((pk or ek) and bit) != 0) {
-                if (r + c == 7) v += 18
+
+            if (isKing) {
+                // Control of the main long diagonal and king mobility
+                if (r + c == 7) v += 24
+                var mob = 0
                 for (d in 0..3) {
                     var n = NEXT[d][s]
-                    while (n >= 0 && (occ and (1 shl n)) == 0) { v += 3; n = NEXT[d][n] }
+                    while (n >= 0 && (occ and (1 shl n)) == 0) {
+                        mob++
+                        n = NEXT[d][n]
+                    }
                 }
+                v += mob * 4
+                if (mob <= 1) v -= 28
+                if (r == 0 || r == 7 || c == 0 || c == 7) v -= if (end) 10 else 4
             } else {
                 val adv = if (mine) 7 - r else r
-                v += if (end) adv * adv * 2 else adv * 4
-                if (!end && adv == 0) v += 10
-                if (c in 2..5) v += 4
+                val friends = if (mine) pAll else eAll
+                val backD0 = if (mine) 2 else 0
+                val fwdD0 = if (mine) 0 else 2
+
+                v += if (end) adv * adv * 3 else adv * 5
+                // Keep back-rank guards intact in opening/midgame
+                if (!end && adv == 0) {
+                    v += if (c in 2..5) 18 else 12
+                }
+                // Central structure & edge vulnerability
+                if (c in 2..5) v += 6
+                // Connected / backed-up piece (หมากผูก)
+                var backed = 0
+                for (d in backD0..backD0 + 1) {
+                    val nb = NEXT[d][s]
+                    if (nb >= 0 && (friends and (1 shl nb)) != 0) backed++
+                }
+                if (backed > 0) v += if (end) 8 else 12 + backed * 4
+                // Open runway toward promotion when close
+                if (adv >= 4) {
+                    var runway = 0
+                    for (d in fwdD0..fwdD0 + 1) {
+                        val f1 = NEXT[d][s]
+                        if (f1 >= 0 && (occ and (1 shl f1)) == 0) runway++
+                    }
+                    v += runway * (adv - 2) * 5
+                }
             }
             score += if (mine) v else -v
         }
+
+        // Endgame chase: drive the weaker side toward edges/corners
         if (end && material != 0) {
             val sign = if (material > 0) 1 else -1
             val strongKings = if (sign > 0) pk else ek
-            var weak = if (sign > 0) em or ek else pm or pk
-            var chase = (12 - total) * 15
+            val weakAll = if (sign > 0) eAll else pAll
+            var chase = (14 - total) * 16
             if (strongKings != 0) {
-                var w = weak
+                var w = weakAll
                 while (w != 0) {
                     val s = Integer.numberOfTrailingZeros(w)
                     w = w and (w - 1)
-                    chase += 5 * maxOf(Math.abs(2 * row(s) - 7), Math.abs(2 * col(s) - 7))
+                    chase += 6 * maxOf(Math.abs(2 * row(s) - 7), Math.abs(2 * col(s) - 7))
                 }
                 var k = strongKings
                 while (k != 0) {
                     val s = Integer.numberOfTrailingZeros(k)
                     k = k and (k - 1)
                     var best = 8
-                    weak = if (sign > 0) em or ek else pm or pk
-                    while (weak != 0) {
-                        val t = Integer.numberOfTrailingZeros(weak)
-                        weak = weak and (weak - 1)
+                    var wt = weakAll
+                    while (wt != 0) {
+                        val t = Integer.numberOfTrailingZeros(wt)
+                        wt = wt and (wt - 1)
                         best = minOf(best, maxOf(Math.abs(row(s) - row(t)), Math.abs(col(s) - col(t))))
                     }
-                    chase += (8 - best) * 8
+                    chase += (8 - best) * 9
                 }
             }
             score += sign * chase
@@ -213,15 +259,16 @@ object MakhosEngine {
         return if (side == 0) score else -score
     }
 
-    private fun order(ply: Int, side: Int, hashMove: Int, hashCap: Int, mm: Int) {
+    private fun order(ply: Int, side: Int, hashMove: Int, hashCap: Int, mm: Int, ok: Int) {
+        val promoRow = if (side == 0) 0 else 7
         for (i in 0 until cnt[ply]) {
             val m = mv[ply][i]
             val c = cp[ply][i]
             val to = m shr 5
             ord[ply][i] = when {
                 m == hashMove && c == hashCap -> 1 shl 30
-                c != 0 -> (1 shl 24) + Integer.bitCount(c) * 1000
-                (mm and (1 shl (m and 31))) != 0 && row(to) == (if (side == 0) 0 else 7) -> 1 shl 23
+                c != 0 -> (1 shl 24) + Integer.bitCount(c) * 1000 + Integer.bitCount(c and ok) * 600
+                (mm and (1 shl (m and 31))) != 0 && row(to) == promoRow -> 1 shl 23
                 m == killers[ply][0] -> 1 shl 22
                 m == killers[ply][1] -> 1 shl 21
                 else -> history[side][m]
@@ -238,8 +285,10 @@ object MakhosEngine {
         t = ord[ply][i]; ord[ply][i] = ord[ply][best]; ord[ply][best] = t
     }
 
-    private fun child(mm: Int, mk: Int, om: Int, ok: Int, side: Int, m: Int, c: Int,
-                      depth: Int, a: Int, b: Int, ply: Int, q: Int): Int {
+    private fun child(
+        mm: Int, mk: Int, om: Int, ok: Int, side: Int, m: Int, c: Int,
+        depth: Int, a: Int, b: Int, ply: Int, q: Int
+    ): Int {
         val fb = 1 shl (m and 31)
         val to = m shr 5
         val tb = 1 shl to
@@ -252,9 +301,10 @@ object MakhosEngine {
         }
         return -search(om and c.inv(), ok and c.inv(), nm, nk, 1 - side, depth, -b, -a, ply + 1, q)
     }
-
-    private fun search(mm: Int, mk: Int, om: Int, ok: Int, side: Int, depth: Int,
-                       alpha0: Int, beta0: Int, ply: Int, q: Int): Int {
+        private fun search(
+        mm: Int, mk: Int, om: Int, ok: Int, side: Int, depth: Int,
+        alpha0: Int, beta0: Int, ply: Int, q: Int
+    ): Int {
         if ((++nodes and 1023) == 0 && System.currentTimeMillis() > deadline) throw Timeout
         if ((mm or mk) == 0) return -WIN + ply
         if (ply >= MAXPLY - 1) return evaluate(mm, mk, om, ok, side)
@@ -271,12 +321,13 @@ object MakhosEngine {
         val slot = (h.toInt() and (TTN - 1))
         var hm = -1
         var hc = 0
+        var oldDepth = -1
         if (ttKey[slot] == h) {
             hm = ttMove[slot]
             hc = ttCap[slot]
             val info = ttInfo[slot]
-            val d = (info shr 2) and 255
-            if (depth > 0 && d >= depth) {
+            oldDepth = (info shr 2) and 255
+            if (depth > 0 && oldDepth >= depth) {
                 var s = info shr 10
                 if (s > MATE) s -= ply else if (s < -MATE) s += ply
                 val flag = info and 3
@@ -292,15 +343,17 @@ object MakhosEngine {
                 generate(ply, mm, mk, om, ok, side, false)
                 return if (cnt[ply] == 0) -WIN + ply else evaluate(mm, mk, om, ok, side)
             }
-            if (q >= 8) return evaluate(mm, mk, om, ok, side)
+            if (q >= 10) return evaluate(mm, mk, om, ok, side)
         } else if (n == 0) return -WIN + ply
 
-        order(ply, side, hm, hc, mm)
+        order(ply, side, hm, hc, mm, ok)
         line[ply] = h
         val outerRep = repLow
         repLow = MAXPLY
         val endgame = Integer.bitCount(mm or mk or om or ok) <= 8
-        val ext = if (n == 1 && depth > 0 && cp[ply][0] != 0 && ply < 40) 1 else 0
+        val promoRow = if (side == 0) 0 else 7
+        val forcedExt = if (n == 1 && depth > 0 && cp[ply][0] != 0 && ply < 48) 1 else 0
+
         var best = -INF
         var bestM = -1
         var bestC = 0
@@ -308,12 +361,17 @@ object MakhosEngine {
             pick(ply, j)
             val m = mv[ply][j]
             val c = cp[ply][j]
+            val isPromo = c == 0 && (mm and (1 shl (m and 31))) != 0 && row(m shr 5) == promoRow
+            val ext = if (forcedExt > 0 || (isPromo && depth > 0 && ply < 40)) 1 else 0
             val nd = if (quiescent) 0 else depth - 1 + ext
             val nq = if (quiescent) q + 1 else 0
             var v: Int
-            if (j == 0 || quiescent) v = child(mm, mk, om, ok, side, m, c, nd, alpha, beta, ply, nq)
-            else {
-                val red = if (!endgame && depth >= 3 && j >= 4 && c == 0) 1 else 0
+            if (j == 0 || quiescent) {
+                v = child(mm, mk, om, ok, side, m, c, nd, alpha, beta, ply, nq)
+            } else {
+                val red = if (!endgame && depth >= 3 && j >= 4 && c == 0 && !isPromo) {
+                    if (j >= 10 && depth >= 6) 2 else 1
+                } else 0
                 v = child(mm, mk, om, ok, side, m, c, nd - red, alpha, alpha + 1, ply, nq)
                 if (v > alpha && red > 0) v = child(mm, mk, om, ok, side, m, c, nd, alpha, alpha + 1, ply, nq)
                 if (v > alpha && v < beta) v = child(mm, mk, om, ok, side, m, c, nd, alpha, beta, ply, nq)
@@ -328,17 +386,21 @@ object MakhosEngine {
                 break
             }
         }
+
         val myRep = repLow
         repLow = minOf(outerRep, myRep)
         if (!quiescent) {
-            var s = best
-            if (s > MATE) s += ply else if (s < -MATE) s -= ply
-            val flag = if (best <= alpha0) UPPER else if (best >= beta) LOWER else EXACT
-            val d = if (myRep < ply) 0 else minOf(depth, 255)
-            ttKey[slot] = h
-            ttInfo[slot] = (s shl 10) or (d shl 2) or flag
-            ttMove[slot] = bestM
-            ttCap[slot] = bestC
+            val newD = if (myRep < ply) 0 else minOf(depth, 255)
+            // Depth-preferred replacement: keep deeper cached results for same slot
+            if (ttKey[slot] != h || newD >= oldDepth || newD == 0) {
+                var s = best
+                if (s > MATE) s += ply else if (s < -MATE) s -= ply
+                val flag = if (best <= alpha0) UPPER else if (best >= beta) LOWER else EXACT
+                ttKey[slot] = h
+                ttInfo[slot] = (s shl 10) or (newD shl 2) or flag
+                ttMove[slot] = bestM
+                ttCap[slot] = bestC
+            }
         }
         return best
     }
@@ -367,11 +429,17 @@ object MakhosEngine {
         val total = Integer.bitCount(pm or pk or em or ek)
         if (total >= 16) played.clear()
         val start = System.currentTimeMillis()
-        val budget = if (total <= 6) 5500L else 4000L
+        // 6.5s–8.0s deep search budget
+        val budget = when {
+            total <= 6 -> 8000L
+            total <= 10 -> 7000L
+            else -> 6500L
+        }
         deadline = start + budget
         nodes = 0
         repLow = MAXPLY
-        history.forEach { it.fill(0) }
+        // Age history instead of wiping so tactical memory persists across turns
+        for (s in 0..1) for (k in 0 until 1024) history[s][k] = history[s][k] shr 1
         killers.forEach { it.fill(0) }
         line[0] = hash(mm, mk, om, ok, side)
 
@@ -380,8 +448,8 @@ object MakhosEngine {
         var bestI = 0
         var bestScore = 0
         try {
-            for (d in 1..depth.coerceIn(1, 60)) {
-                var window = if (d >= 5) 50 else INF
+            for (d in 1..depth.coerceIn(1, MAX_DEPTH)) {
+                var window = if (d >= 5) 35 else INF
                 while (true) {
                     val lo = maxOf(-INF, bestScore - window)
                     val hi = minOf(INF, bestScore + window)
@@ -399,7 +467,10 @@ object MakhosEngine {
                         if (v > alpha) alpha = v
                         if (alpha >= hi) break
                     }
-                    if ((top <= lo || top >= hi) && window < INF) { window = INF; continue }
+                    if ((top <= lo || top >= hi) && window < INF) {
+                        window = if (window >= 400) INF else window * 3
+                        continue
+                    }
                     bestScore = top
                     bestI = topI
                     break
@@ -408,12 +479,12 @@ object MakhosEngine {
                 System.arraycopy(list, 0, list, 1, at)
                 list[0] = bestI
                 val spent = System.currentTimeMillis() - start
-                if (n == 1 && d >= 8) break
+                if (n == 1 && d >= 10) break
                 if (Math.abs(bestScore) > MATE && d > WIN - Math.abs(bestScore) + 2) break
-                if (spent > budget * 6 / 10) break
+                if (spent > budget * 3 / 4) break
             }
         } catch (e: Timeout) {
-            // keep the result of the last completed depth
+            // keep best completed depth
         }
 
         val key = after(mm, mk, om, ok, side, mv[0][bestI], cp[0][bestI])
