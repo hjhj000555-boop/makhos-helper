@@ -60,11 +60,23 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastCmdFrom: Pair<Int, Int>? = null
     private var lastCmdTo: Pair<Int, Int>? = null
     private var waitingOppBoardSig: String? = null
+    private var waitingOppSinceMs = 0L
+    private var sawOppTurn = false
+    private var lastOppSig: String? = null
 
     private val pollRunnable = Runnable { pollOnce() }
 
     private lateinit var prefs: SharedPreferences
     @Volatile private var currentPlayMode: String = MainActivity.MODE_FAST_WIN
+    @Volatile private var currentThinkSpeed: String = MainActivity.SPEED_BLITZ
+    private var prevEvalCp: Int? = null
+    private var prevPieceCount: Int = 0
+
+    private data class PickResult(
+        val move: MakhosEngine.Move,
+        val evalCp: Int,
+        val isBlunder: Boolean
+    )
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
         when (key) {
@@ -76,6 +88,13 @@ class MakhosOverlayService : AccessibilityService() {
                     MainActivity.KEY_MAKHOS_MODE,
                     MainActivity.MODE_FAST_WIN
                 ) ?: MainActivity.MODE_FAST_WIN
+                lastSpokenKey = null
+            }
+            MainActivity.KEY_THINK_SPEED -> {
+                currentThinkSpeed = sp.getString(
+                    MainActivity.KEY_THINK_SPEED,
+                    MainActivity.SPEED_BLITZ
+                ) ?: MainActivity.SPEED_BLITZ
                 lastSpokenKey = null
             }
         }
@@ -98,6 +117,10 @@ class MakhosOverlayService : AccessibilityService() {
             MainActivity.KEY_MAKHOS_MODE,
             MainActivity.MODE_FAST_WIN
         ) ?: MainActivity.MODE_FAST_WIN
+        currentThinkSpeed = prefs.getString(
+            MainActivity.KEY_THINK_SPEED,
+            MainActivity.SPEED_BLITZ
+        ) ?: MainActivity.SPEED_BLITZ
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         initTts()
         // Pre-warm Freed V2 quietly so it is instant the moment user taps "เปิดตัวช่วย"
@@ -243,8 +266,7 @@ class MakhosOverlayService : AccessibilityService() {
         releaseAudioFocusNow()
         resetAllState()
     }
-
-    private fun resetAllState() {
+        private fun resetAllState() {
         prevThumb = null
         prevBotClockThumb = null
         prevTopClockThumb = null
@@ -256,8 +278,14 @@ class MakhosOverlayService : AccessibilityService() {
         lastCmdFrom = null
         lastCmdTo = null
         waitingOppBoardSig = null
+        waitingOppSinceMs = 0L
+        sawOppTurn = false
+        lastOppSig = null
+        prevEvalCp = null
+        prevPieceCount = 0
     }
-        private fun showToast(msg: String) {
+
+    private fun showToast(msg: String) {
         mainHandler.post {
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
@@ -361,13 +389,15 @@ class MakhosOverlayService : AccessibilityService() {
             lastCmdFrom = null
             lastCmdTo = null
             waitingOppBoardSig = null
+            waitingOppSinceMs = 0L
+            sawOppTurn = false
+            lastOppSig = null
+            prevEvalCp = null
+            prevPieceCount = 0
             return
         }
 
-        // 1) Detect our turn using BOTH player timers (avatar yellow ring + clock tick) AND brackets:
-        //    - Online (landscape): top/bottom avatar yellow timer ring (instant) + top/bottom clock tick
-        //      overrides stuck green brackets when opponent lags
-        //    - Bot (portrait): bottom/top clock tick + green brackets
+        // 1) Detect our turn using BOTH player timers (avatar yellow ring + clock tick) AND brackets
         val bracketCells = findGreenBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
         val goldCells = findGoldBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
 
@@ -405,9 +435,7 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
 
-        // 2) Smart overlay filter:
-        //    - Normal moves & small capture smoke/sparks: treat like air, calculate immediately!
-        //    - Heavy multi-capture banner / giant cap covering board center: pause 1 frame to clear
+        // 2) Smart overlay filter
         val curThumb = sampleBoardThumb(bitmap, boardLeft, boardTop, boardW, boardH)
         val prev = prevThumb
         prevThumb = curThumb
@@ -420,6 +448,7 @@ class MakhosOverlayService : AccessibilityService() {
         if (isOurTurn) {
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now)
         } else {
+            sawOppTurn = true
             lastSpokenKey = null
             lastSpokenText = null
         }
@@ -462,7 +491,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return ok(topBg) && ok(botBg)
     }
-        private fun handleOurTurn(
+
+    private fun handleOurTurn(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -481,40 +511,58 @@ class MakhosOverlayService : AccessibilityService() {
         if (!isValidBoardState(board)) return
 
         val oppSig = buildOppSig(board)
-        // If we are waiting for opponent to respond after user already moved:
-        // stay 100% silent until opponent's pieces actually move!
+
+        // If opponent's pieces changed since last frame, clear stale move locks immediately
+        if (lastOppSig != null && oppSig != lastOppSig) {
+            waitingOppBoardSig = null
+            waitingOppSinceMs = 0L
+            sawOppTurn = false
+            lastCmdFrom = null
+            lastCmdTo = null
+            lastSpokenKey = null
+            lastSpokenText = null
+        }
+        lastOppSig = oppSig
+
+        // Self-healing lock: while waiting for opponent after user executed our last move,
+        // stay silent until ANY of: (1) opponent pieces changed, (2) we saw opponent's turn
+        // and timer returned to us, or (3) 10s safety timeout.
         if (waitingOppBoardSig != null) {
-            if (oppSig == waitingOppBoardSig) {
-                return
-            } else {
-                // Opponent has moved! Unlock for our new turn.
+            val oppMoved = (oppSig != waitingOppBoardSig)
+            val timedOut = (now - waitingOppSinceMs >= 10000L)
+            if (oppMoved || sawOppTurn || timedOut) {
                 waitingOppBoardSig = null
+                waitingOppSinceMs = 0L
+                sawOppTurn = false
                 lastCmdFrom = null
                 lastCmdTo = null
                 lastSpokenKey = null
                 lastSpokenText = null
+            } else {
+                return
             }
         }
-
-        // Check if user ALREADY executed our last spoken move (source empty & target now has our piece)
+                // Check if user ALREADY executed our last spoken move (only within 8s of speaking it)
         val cmdFrom = lastCmdFrom
         val cmdTo = lastCmdTo
-        if (cmdFrom != null && cmdTo != null) {
+        if (cmdFrom != null && cmdTo != null && (now - lastSpokenAtMs <= 8000L)) {
             val srcPiece = board[cmdFrom.first][cmdFrom.second]
             val dstPiece = board[cmdTo.first][cmdTo.second]
             if (srcPiece == MakhosEngine.EMPTY && (dstPiece == MakhosEngine.P_MAN || dstPiece == MakhosEngine.P_KING)) {
                 waitingOppBoardSig = oppSig
+                waitingOppSinceMs = now
+                sawOppTurn = false
                 lastSpokenKey = null
                 lastSpokenText = null
                 return
             }
         }
 
-        // If OUR piece currently has the gold/yellow bracket [ ], we just moved it — lock & do not speak!
+        // Non-locking gold-bracket guard: if OUR piece currently has the gold bracket [ ],
+        // we just moved it — skip this frame only so it can NEVER permanently mute future turns!
         for ((gr, gc) in goldCells) {
             val p = board[gr][gc]
             if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
-                waitingOppBoardSig = oppSig
                 return
             }
         }
@@ -530,16 +578,36 @@ class MakhosOverlayService : AccessibilityService() {
             return
         }
 
+        // Reset blunder baseline if a new match started (piece count jumped upward)
+        val curPieceCount = countPieces(board)
+        if (prevPieceCount > 0 && curPieceCount > prevPieceCount + 1) {
+            prevEvalCp = null
+        }
+        prevPieceCount = curPieceCount
+
         // Instant forced single move (0.01s) when Thai Checkers leaves only 1 legal move
         val forced = findSingleForcedMove(board)
-        val move = forced ?: selectMoveByPlayMode(board) ?: return
+        val pick = if (forced != null) {
+            PickResult(forced, prevEvalCp ?: 0, false)
+        } else {
+            selectMoveByPlayMode(board) ?: return
+        }
         if (!autoRunning) return
+        val move = pick.move
+        if (forced == null) {
+            prevEvalCp = pick.evalCp
+        }
 
         val moveSpeech = formatMoveSpeech(move, orange)
-        val speech = if (move.captures.size >= 2 && ttsThai) {
+        val baseSpeech = if (move.captures.size >= 2 && ttsThai) {
             "กิน ${move.captures.size} ต่อ $moveSpeech"
         } else {
             moveSpeech
+        }
+        val speech = if (pick.isBlunder && ttsThai) {
+            "เขาพลาดแล้ว $baseSpeech"
+        } else {
+            baseSpeech
         }
 
         lastSpokenKey = boardKey
@@ -547,29 +615,56 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenAtMs = System.currentTimeMillis()
         lastCmdFrom = move.fromRow to move.fromCol
         lastCmdTo = move.toRow to move.toCol
+        sawOppTurn = false
         speak(speech)
     }
 
-    private fun selectMoveByPlayMode(board: Array<IntArray>): MakhosEngine.Move? {
+    private fun isOpponentBlunder(newScoreCp: Int): Boolean {
+        val prev = prevEvalCp ?: return false
+        return (newScoreCp - prev) >= 150 || (prev < 200 && newScoreCp >= 400)
+    }
+
+    private fun selectMoveByPlayMode(board: Array<IntArray>): PickResult? {
         val pieceCount = countPieces(board)
+        val isMaxSpeed = (currentThinkSpeed == MainActivity.SPEED_MAX)
+
         if (currentPlayMode == MainActivity.MODE_FAST_WIN) {
-            val timeMs = if (pieceCount <= 6) 1400L else 2200L
-            return FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
+            val timeMs = if (isMaxSpeed) {
+                if (pieceCount <= 6) 1800L else 3000L
+            } else {
+                if (pieceCount <= 6) 800L else 1100L
+            }
+            val move = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
                 ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
+                ?: return null
+            return PickResult(move, move.score, isOpponentBlunder(move.score))
         }
 
         // 1) Deep Freed V2 search first (populates 128 MB Hash for fast, deep candidate verification)
-        val baseTimeMs = if (pieceCount <= 6) 1200L else 1700L
+        val baseTimeMs = if (isMaxSpeed) {
+            if (pieceCount <= 6) 1500L else 2100L
+        } else {
+            if (pieceCount <= 6) 800L else 1200L
+        }
         val freedBest = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = baseTimeMs)
-            ?: return MakhosEngine.findBestMove(board, isPlayerTurn = true)
+            ?: run {
+                val fallback = MakhosEngine.findBestMove(board, isPlayerTurn = true) ?: return null
+                return PickResult(fallback, fallback.score, false)
+            }
+
+        val blunder = isOpponentBlunder(freedBest.score)
+        // If opponent blundered: INSTANTLY punish with Freed V2's exact killer move (zero mercy!)
+        if (blunder) {
+            return PickResult(freedBest, freedBest.score, true)
+        }
 
         // Keep opening book moves intact (16 pieces) and keep immediate 2+ multi-captures
         if (pieceCount >= 16 || freedBest.captures.size >= 2) {
-            return freedBest
+            return PickResult(freedBest, freedBest.score, false)
         }
 
         val allMoves = generateAllMoves(board, forPlayer = true)
-        if (allMoves.size <= 1) return freedBest
+        if (allMoves.size <= 1) return PickResult(freedBest, freedBest.score, false)
 
         val freedStyle = scoreStyleMove(board, freedBest, currentPlayMode)
         val candidates = allMoves
@@ -577,25 +672,27 @@ class MakhosOverlayService : AccessibilityService() {
             .map { it to scoreStyleMove(board, it, currentPlayMode) }
             .filter { it.second >= freedStyle + 80 }
             .sortedByDescending { it.second }
-            .take(4)
+            .take(3)
 
-        if (candidates.isEmpty()) return freedBest
+        if (candidates.isEmpty()) return PickResult(freedBest, freedBest.score, false)
 
         // 2) Verify top anti-trade / multi-capture-trap candidates with Freed V2 (never blunder!)
         val isCombo = (currentPlayMode == MainActivity.MODE_COMBO_TRAP)
         val freedScore = freedBest.score
         val allowedMargin = if (isCombo) 60 else 25
+        val verifyMs = if (isMaxSpeed) 420L else 280L
         var bestPick = freedBest
+        var bestEval = freedScore
         var bestStyle = freedStyle
 
         for ((cand, candStyle) in candidates) {
-            if (!autoRunning) return freedBest
+            if (!autoRunning) return PickResult(freedBest, freedScore, false)
             val afterUs = applyMove(board, cand, forPlayer = true)
             val oppMoves = generateAllMoves(afterUs, forPlayer = false)
             val ourVerifiedScore = if (oppMoves.isEmpty()) {
                 99999
             } else {
-                val oppReply = FreedUciEngine.findBestMove(afterUs, isPlayerTurn = false, moveTimeMs = 450L)
+                val oppReply = FreedUciEngine.findBestMove(afterUs, isPlayerTurn = false, moveTimeMs = verifyMs)
                     ?: continue
                 -oppReply.score
             }
@@ -607,10 +704,11 @@ class MakhosOverlayService : AccessibilityService() {
 
             if (keepsWin && candStyle > bestStyle) {
                 bestPick = cand
+                bestEval = ourVerifiedScore
                 bestStyle = candStyle
             }
         }
-        return bestPick
+        return PickResult(bestPick, bestEval, false)
     }
 
     private fun scoreStyleMove(board: Array<IntArray>, move: MakhosEngine.Move, mode: String): Int {
@@ -655,17 +753,13 @@ class MakhosOverlayService : AccessibilityService() {
         if (minNextCap == 99) minNextCap = 0
 
         if (oppMustCapture && minNextCap >= 2) {
-            // Forced trap: opponent must take 1, then we sweep 2+ in a row!
             score += if (cleanSweepTrap) 1200 else 750
         } else if (maxOppCap == 0) {
-            // Clean non-trading move: preserves ALL our pieces!
             score += if (isComboMode) 320 else 200
             if (isComboMode && maxNextCap >= 2) {
-                // Builds a multi-capture threat next turn without giving up a piece
                 score += 240
             }
         } else if (oppMustCapture && maxOppCap == 1 && maxNextCap <= 1) {
-            // Initiates a boring 1-for-1 trade -> heavily penalize in Combo Trap mode!
             score -= if (isComboMode) 450 else 180
         } else if (move.captures.size == 1 && maxOppCap >= 1) {
             score -= if (isComboMode) 350 else 140
@@ -677,7 +771,7 @@ class MakhosOverlayService : AccessibilityService() {
             score += 240
         }
 
-        // Solid diagonal formation & back-row defense (keeps pieces alive for big sweeps)
+        // Solid diagonal formation & back-row defense
         val drs = intArrayOf(1, 1)
         val dcs = intArrayOf(-1, 1)
         for (i in 0..1) {
@@ -958,7 +1052,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return board
     }
-        private fun findGreenBracketCells(
+
+    private fun findGreenBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -966,8 +1061,8 @@ class MakhosOverlayService : AccessibilityService() {
         cellH: Float
     ): List<Pair<Int, Int>> {
         val result = ArrayList<Pair<Int, Int>>()
-        val dxs = floatArrayOf(0.06f, 0.10f, 0.90f, 0.94f)
-        val dys = floatArrayOf(0.06f, 0.10f, 0.14f, 0.86f, 0.90f, 0.94f)
+        val dxs = floatArrayOf(0.02f, 0.04f, 0.06f, 0.08f, 0.92f, 0.94f, 0.96f, 0.98f)
+        val dys = floatArrayOf(0.02f, 0.04f, 0.06f, 0.08f, 0.92f, 0.94f, 0.96f, 0.98f)
         for (r in 0..7) {
             for (c in 0..7) {
                 if ((r + c) % 2 != 1) continue
@@ -982,7 +1077,7 @@ class MakhosOverlayService : AccessibilityService() {
                         val rr = Color.red(p)
                         val gg = Color.green(p)
                         val bb = Color.blue(p)
-                        if (gg > 155 && gg - rr > 55 && gg - bb > 55) gCnt++
+                        if (gg > 140 && (gg - rr) > 32 && (gg - bb) > 38) gCnt++
                     }
                 }
                 if (gCnt >= 3) result.add(r to c)
@@ -990,8 +1085,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-
-    private fun findGoldBracketCells(
+        private fun findGoldBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
