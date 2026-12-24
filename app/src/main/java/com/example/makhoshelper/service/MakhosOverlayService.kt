@@ -493,25 +493,24 @@ class MakhosOverlayService : AccessibilityService() {
         val darkPct = darkCnt * 100f / total
         val darkLeftPct = if (leftTotal > 0) darkLeft * 100f / leftTotal else 0f
         val darkRightPct = if (rightTotal > 0) darkRight * 100f / rightTotal else 0f
-        val diagCapPct = if (capCount > 0) ((tlCap - trCap) + (brCap - blCap)) * 100f / capCount else 0f
+        val diagCapPct = if (capCount > 0) ((trCap + blCap) - (tlCap + brCap)) * 100f / capCount else 0f
 
         val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
         val isDefaultWhite = whitePct >= 15f && tealPct < 2.0f && centerSatAvg < 28.0
 
-        val isOrangeKing = diagCapPct >= 5.0f || darkPct > 10.0f || (darkLeftPct - darkRightPct) > 5.0f
+        val isOrangeKing = diagCapPct >= 2.0f
         val isWhiteKing = (darkLeftPct - darkRightPct) > 12.0f || darkPct > 24.0f
 
         return if (playerOrange) {
             when {
                 isDefaultOrange -> if (isOrangeKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
-                isDefaultWhite -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
-                else -> if (isWhiteKing || isOrangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+                else -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
             }
         } else {
             when {
                 isDefaultWhite -> if (isWhiteKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
                 isDefaultOrange -> if (isOrangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
-                else -> if (isWhiteKing || isOrangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+                else -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
             }
         }
     }
