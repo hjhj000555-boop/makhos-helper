@@ -233,24 +233,46 @@ class MakhosOverlayService : AccessibilityService() {
             return
         }
 
-        // 1) Detect our turn:
-        //    - Online mode: bright green corner brackets [ ] appear around our movable pieces
-        //    - Bot mode (portrait, no green brackets): bottom player clock ticks while top clock freezes
+        // 1) Detect our turn using BOTH player timers (avatar yellow ring + clock tick) AND brackets:
+        //    - Online (landscape): top/bottom avatar yellow timer ring (instant) + top/bottom clock tick
+        //      overrides stuck green brackets when opponent lags
+        //    - Bot (portrait): bottom/top clock tick + green brackets
         val bracketCells = findGreenBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
         val goldCells = findGoldBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
-        val curBotClock = if (!landscape) sampleRectThumb(bitmap, w * 0.48f, h * 0.94f, w * 0.24f, h * 0.05f) else null
-        val curTopClock = if (!landscape) sampleRectThumb(bitmap, w * 0.48f, h * 0.06f, w * 0.24f, h * 0.05f) else null
-        val botClockTicked = curBotClock != null && prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
-        val topClockTicked = curTopClock != null && prevTopClockThumb != null && isClockChanged(prevTopClockThumb!!, curTopClock)
+
+        val curBotClock = if (landscape) {
+            sampleRectThumb(bitmap, w * 0.14f, h * 0.92f, w * 0.11f, h * 0.06f)
+        } else {
+            sampleRectThumb(bitmap, w * 0.48f, h * 0.94f, w * 0.24f, h * 0.05f)
+        }
+        val curTopClock = if (landscape) {
+            sampleRectThumb(bitmap, w * 0.14f, h * 0.09f, w * 0.11f, h * 0.06f)
+        } else {
+            sampleRectThumb(bitmap, w * 0.48f, h * 0.06f, w * 0.24f, h * 0.05f)
+        }
+        val botClockTicked = prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
+        val topClockTicked = prevTopClockThumb != null && isClockChanged(prevTopClockThumb!!, curTopClock)
         prevBotClockThumb = curBotClock
         prevTopClockThumb = curTopClock
 
-        val isOurTurn = when {
-            bracketCells.isNotEmpty() -> true
-            !landscape && botClockTicked -> true
-            !landscape && topClockTicked -> false
-            !landscape && prevWasOurTurn == true -> true
-            else -> false
+        val isOurTurn = if (landscape) {
+            val topYellow = sampleYellowPct(bitmap, w * 0.050f, h * 0.015f, w * 0.062f, h * 0.130f)
+            val botYellow = sampleYellowPct(bitmap, w * 0.050f, h * 0.855f, w * 0.062f, h * 0.130f)
+            val topTimerActive = (topYellow >= 3.0f && botYellow < 1.5f) || (topClockTicked && !botClockTicked)
+            val botTimerActive = (botYellow >= 3.0f && topYellow < 1.5f) || (botClockTicked && !topClockTicked)
+            when {
+                topTimerActive -> false
+                botTimerActive -> true
+                else -> bracketCells.isNotEmpty()
+            }
+        } else {
+            when {
+                bracketCells.isNotEmpty() -> true
+                botClockTicked -> true
+                topClockTicked -> false
+                prevWasOurTurn == true -> true
+                else -> false
+            }
         }
 
         // 2) Smart overlay filter:
@@ -272,7 +294,35 @@ class MakhosOverlayService : AccessibilityService() {
             lastSpokenText = null
         }
     }
-        private fun isWoodBoard(topBg: FloatArray, botBg: FloatArray): Boolean {
+        private fun sampleYellowPct(
+        bmp: Bitmap,
+        left: Float,
+        top: Float,
+        rectW: Float,
+        rectH: Float
+    ): Float {
+        val cols = 20
+        val rows = 20
+        var hits = 0
+        var total = 0
+        for (gy in 0 until rows) {
+            val y = (top + rectH * (gy + 0.5f) / rows).toInt().coerceIn(0, bmp.height - 1)
+            for (gx in 0 until cols) {
+                val x = (left + rectW * (gx + 0.5f) / cols).toInt().coerceIn(0, bmp.width - 1)
+                val p = bmp.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                if (r > 195 && g > 165 && b < 85 && (r - b) > 130 && (g - b) > 105) {
+                    hits++
+                }
+                total++
+            }
+        }
+        return if (total > 0) hits * 100f / total else 0f
+    }
+
+    private fun isWoodBoard(topBg: FloatArray, botBg: FloatArray): Boolean {
         fun ok(bg: FloatArray): Boolean {
             val r = bg[0]
             val g = bg[1]
