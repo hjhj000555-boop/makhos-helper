@@ -325,12 +325,12 @@ class MakhosOverlayService : AccessibilityService() {
         val curBotClock = if (landscape) {
             sampleRectThumb(bitmap, w * 0.14f, h * 0.92f, w * 0.11f, h * 0.06f)
         } else {
-            sampleRectThumb(bitmap, w * 0.48f, h * 0.94f, w * 0.24f, h * 0.05f)
+            sampleRectThumb(bitmap, w * 0.52f, h * 0.950f, w * 0.20f, h * 0.034f)
         }
         val curTopClock = if (landscape) {
             sampleRectThumb(bitmap, w * 0.14f, h * 0.09f, w * 0.11f, h * 0.06f)
         } else {
-            sampleRectThumb(bitmap, w * 0.48f, h * 0.06f, w * 0.24f, h * 0.05f)
+            sampleRectThumb(bitmap, w * 0.52f, h * 0.068f, w * 0.20f, h * 0.032f)
         }
         val botClockTicked = prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
         val topClockTicked = prevTopClockThumb != null && isClockChanged(prevTopClockThumb!!, curTopClock)
@@ -349,10 +349,9 @@ class MakhosOverlayService : AccessibilityService() {
             }
         } else {
             when {
-                bracketCells.isNotEmpty() -> true
-                botClockTicked -> true
                 topClockTicked -> false
-                prevWasOurTurn == true -> true
+                botClockTicked -> true
+                bracketCells.isNotEmpty() -> true
                 else -> false
             }
         }
