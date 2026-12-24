@@ -119,6 +119,7 @@ class MakhosOverlayService : AccessibilityService() {
         autoRunning = true
         resetAllState()
         updateToggleButton()
+        worker.execute { FreedUciEngine.warmup() }
         speak(if (ttsThai) "เริ่มแล้ว" else "Started")
         scheduleNextPoll(150L)
     }
@@ -246,15 +247,15 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-        private fun scheduleNextPoll(minDelayMs: Long = 100L) {
+
+    private fun scheduleNextPoll(minDelayMs: Long = 100L) {
         if (!autoRunning) return
         mainHandler.removeCallbacks(pollRunnable)
         val elapsed = System.currentTimeMillis() - lastShotAtMs
         val waitMs = max(minDelayMs, 1050L - elapsed)
         mainHandler.postDelayed(pollRunnable, waitMs)
     }
-
-    private fun pollOnce() {
+        private fun pollOnce() {
         if (!autoRunning || pollInFlight) return
         pollInFlight = true
         lastShotAtMs = System.currentTimeMillis()
@@ -336,13 +337,14 @@ class MakhosOverlayService : AccessibilityService() {
             else -> false
         }
 
-        // 2) Pixel stability filter — waits until explosion smoke & "2 COMBO" vanish completely
+        // 2) Smart overlay filter:
+        //    - Normal moves & small capture smoke/sparks: treat like air, calculate immediately!
+        //    - Heavy multi-capture banner / giant cap covering board center: pause 1 frame to clear
         val curThumb = sampleBoardThumb(bitmap, boardLeft, boardTop, boardW, boardH)
         val prev = prevThumb
-        val turnChanged = (prevWasOurTurn != null && prevWasOurTurn != isOurTurn)
         prevThumb = curThumb
         prevWasOurTurn = isOurTurn
-        if (prev == null || turnChanged || !isThumbStable(prev, curThumb)) {
+        if (prev != null && hasHeavyCenterOverlay(prev, curThumb)) {
             return
         }
 
@@ -383,9 +385,14 @@ class MakhosOverlayService : AccessibilityService() {
             return
         }
 
-        val move = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = 2200L)
-            ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
-            ?: return
+        // Instant forced single move (0.01s) when Thai Checkers leaves only 1 legal move
+        val forced = findSingleForcedMove(board)
+        val move = forced ?: run {
+            val pieceCount = countPieces(board)
+            val timeMs = if (pieceCount <= 6) 1200L else 1600L
+            FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
+                ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
+        } ?: return
         if (!autoRunning) return
 
         val moveSpeech = formatMoveSpeech(move, orange)
@@ -401,7 +408,117 @@ class MakhosOverlayService : AccessibilityService() {
         speak(speech)
     }
 
-    private fun readBoard(
+    private fun countPieces(board: Array<IntArray>): Int {
+        var count = 0
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 == 1 && board[r][c] != MakhosEngine.EMPTY) count++
+            }
+        }
+        return count
+    }
+
+    private fun findSingleForcedMove(board: Array<IntArray>): MakhosEngine.Move? {
+        val captures = ArrayList<MakhosEngine.Move>()
+        val dirs = arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
+
+        fun dfsJumps(
+            fromR: Int,
+            fromC: Int,
+            r: Int,
+            c: Int,
+            king: Boolean,
+            path: MutableList<Pair<Int, Int>>,
+            caps: MutableList<Pair<Int, Int>>,
+            capSet: MutableSet<Int>
+        ) {
+            if (captures.size > 1) return
+            var extended = false
+            val dEnd = if (king) 3 else 1
+            for (d in 0..dEnd) {
+                val dr = dirs[d].first
+                val dc = dirs[d].second
+                var nr = r + dr
+                var nc = c + dc
+                if (king) {
+                    while (nr in 0..7 && nc in 0..7 && (board[nr][nc] == MakhosEngine.EMPTY || (nr == fromR && nc == fromC))) {
+                        nr += dr
+                        nc += dc
+                    }
+                }
+                if (nr !in 0..7 || nc !in 0..7) continue
+                val piece = board[nr][nc]
+                if (piece != MakhosEngine.O_MAN && piece != MakhosEngine.O_KING) continue
+                val capKey = nr * 8 + nc
+                if (capSet.contains(capKey)) continue
+                val lr = nr + dr
+                val lc = nc + dc
+                if (lr !in 0..7 || lc !in 0..7) continue
+                val land = board[lr][lc]
+                if (land != MakhosEngine.EMPTY && !(lr == fromR && lc == fromC)) continue
+
+                extended = true
+                path.add(lr to lc)
+                caps.add(nr to nc)
+                capSet.add(capKey)
+                val promoted = !king && lr == 0
+                if (promoted) {
+                    captures.add(
+                        MakhosEngine.Move(fromR, fromC, lr, lc, ArrayList(caps), 0, ArrayList(path))
+                    )
+                } else {
+                    dfsJumps(fromR, fromC, lr, lc, king, path, caps, capSet)
+                }
+                capSet.remove(capKey)
+                caps.removeAt(caps.size - 1)
+                path.removeAt(path.size - 1)
+                if (captures.size > 1) return
+            }
+            if (!extended && caps.isNotEmpty()) {
+                captures.add(
+                    MakhosEngine.Move(fromR, fromC, r, c, ArrayList(caps), 0, ArrayList(path))
+                )
+            }
+        }
+
+        for (r in 0..7) {
+            for (c in 0..7) {
+                val p = board[r][c]
+                if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
+                    dfsJumps(r, c, r, c, p == MakhosEngine.P_KING, mutableListOf(r to c), mutableListOf(), HashSet())
+                    if (captures.size > 1) return null
+                }
+            }
+        }
+        if (captures.size == 1) return captures[0]
+
+        val quiets = ArrayList<MakhosEngine.Move>()
+        for (r in 0..7) {
+            for (c in 0..7) {
+                val p = board[r][c]
+                if (p != MakhosEngine.P_MAN && p != MakhosEngine.P_KING) continue
+                val king = p == MakhosEngine.P_KING
+                val dEnd = if (king) 3 else 1
+                for (d in 0..dEnd) {
+                    val dr = dirs[d].first
+                    val dc = dirs[d].second
+                    var nr = r + dr
+                    var nc = c + dc
+                    while (nr in 0..7 && nc in 0..7 && board[nr][nc] == MakhosEngine.EMPTY) {
+                        quiets.add(
+                            MakhosEngine.Move(r, c, nr, nc, emptyList(), 0, listOf(r to c, nr to nc))
+                        )
+                        if (quiets.size > 1) return null
+                        if (!king) break
+                        nr += dr
+                        nc += dc
+                    }
+                }
+            }
+        }
+        return if (quiets.size == 1) quiets[0] else null
+    }
+        private fun readBoard(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -423,7 +540,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return board
     }
-        private fun findGreenBracketCells(
+
+    private fun findGreenBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -479,23 +597,31 @@ class MakhosOverlayService : AccessibilityService() {
         return out
     }
 
-    private fun isThumbStable(a: IntArray, b: IntArray): Boolean {
+    private fun hasHeavyCenterOverlay(a: IntArray, b: IntArray): Boolean {
         if (a.size != b.size) return false
-        val pixels = a.size / 3
-        var sumDiff = 0L
-        var changed = 0
-        var i = 0
-        while (i < a.size) {
-            val dr = abs(a[i] - b[i])
-            val dg = abs(a[i + 1] - b[i + 1])
-            val db = abs(a[i + 2] - b[i + 2])
-            sumDiff += dr + dg + db
-            if (max(dr, max(dg, db)) > 20) changed++
-            i += 3
+        val size = 48
+        val totalPixels = size * size
+        var fullChanged = 0
+        var centerPixels = 0
+        var centerChanged = 0
+        for (gy in 0 until size) {
+            val inCenterY = gy in 12..35
+            for (gx in 0 until size) {
+                val idx = (gy * size + gx) * 3
+                val dr = abs(a[idx] - b[idx])
+                val dg = abs(a[idx + 1] - b[idx + 1])
+                val db = abs(a[idx + 2] - b[idx + 2])
+                val diff = max(dr, max(dg, db)) > 24
+                if (diff) fullChanged++
+                if (inCenterY && gx in 12..35) {
+                    centerPixels++
+                    if (diff) centerChanged++
+                }
+            }
         }
-        val meanDiff = sumDiff.toFloat() / a.size
-        val changedPct = changed * 100f / pixels
-        return meanDiff <= 0.65f && changedPct <= 0.65f
+        val fullPct = fullChanged * 100f / totalPixels
+        val centerPct = if (centerPixels > 0) centerChanged * 100f / centerPixels else 0f
+        return centerPct > 8.0f || fullPct > 14.0f
     }
 
     private fun detectPlayerOrange(
@@ -790,7 +916,7 @@ class MakhosOverlayService : AccessibilityService() {
         bg: FloatArray,
         playerOrange: Boolean
     ): Int {
-        // 1) Occupancy gate (inner 72% box ignores green selection brackets [ ])
+        // 1) Occupancy gate (inner 72% box ignores green/gold brackets [ ], black smoke & yellow sparks)
         val x0 = (cellX + cellW * 0.14f).toInt().coerceIn(0, bmp.width - 1)
         val x1 = (cellX + cellW * 0.86f).toInt().coerceIn(x0 + 1, bmp.width)
         val y0 = (cellY + cellH * 0.14f).toInt().coerceIn(0, bmp.height - 1)
@@ -807,6 +933,8 @@ class MakhosOverlayService : AccessibilityService() {
         var sumRSq = 0.0
         var centerCnt = 0
         var centerSatSum = 0.0
+        var centerLumSum = 0.0
+        var centerLumSqSum = 0.0
 
         var y = y0
         while (y < y1) {
@@ -818,21 +946,29 @@ class MakhosOverlayService : AccessibilityService() {
                 val bl = Color.blue(p)
                 val mx = max(r, max(g, bl))
                 val mn = min(r, min(g, bl))
-                val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
 
-                if (abs(r - bg[0]) + abs(g - bg[1]) + abs(bl - bg[2]) > 55f) bgDiff++
-                if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
-                if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
-                sumR += r
-                sumRSq += r.toDouble() * r.toDouble()
+                // Treat capture explosion black smoke & bright yellow sparks like air
+                val isSmokeOrSpark = mx < 45 || (r > 210 && g > 190 && bl < 80)
+                if (!isSmokeOrSpark) {
+                    val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
 
-                val dx = abs(x - midX) / (max(1, x1 - x0).toFloat() * 0.5f)
-                val dy = abs(y - midY) / (max(1, y1 - y0).toFloat() * 0.5f)
-                if (dx < 0.45f && dy < 0.45f) {
-                    centerCnt++
-                    centerSatSum += sat
+                    if (abs(r - bg[0]) + abs(g - bg[1]) + abs(bl - bg[2]) > 55f) bgDiff++
+                    if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
+                    if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
+                    sumR += r
+                    sumRSq += r.toDouble() * r.toDouble()
+
+                    val dx = abs(x - midX) / (max(1, x1 - x0).toFloat() * 0.5f)
+                    val dy = abs(y - midY) / (max(1, y1 - y0).toFloat() * 0.5f)
+                    if (dx < 0.45f && dy < 0.45f) {
+                        val lum = 0.299 * r + 0.587 * g + 0.114 * bl
+                        centerCnt++
+                        centerSatSum += sat
+                        centerLumSum += lum
+                        centerLumSqSum += lum * lum
+                    }
+                    total++
                 }
-                total++
                 x += step
             }
             y += step
@@ -846,6 +982,13 @@ class MakhosOverlayService : AccessibilityService() {
         val meanR = sumR / total
         val stdR = sqrt(max(0.0, sumRSq / total - meanR * meanR))
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
+        val centerLumMean = if (centerCnt > 0) centerLumSum / centerCnt else 0.0
+        val centerLumStd = if (centerCnt > 0) {
+            sqrt(max(0.0, centerLumSqSum / centerCnt - centerLumMean * centerLumMean))
+        } else 0.0
+
+        // Reject hollow previous-move ring (flat yellow/wood interior, no piece logo)
+        if (centerLumStd < 12.5 && whitePct < 2.0f && tealPct < 2.0f) return MakhosEngine.EMPTY
 
         // 2) 8x8 RGB Template Matching
         val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH)
