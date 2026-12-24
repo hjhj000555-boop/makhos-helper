@@ -63,6 +63,9 @@ class MakhosOverlayService : AccessibilityService() {
     private var waitingOppSinceMs = 0L
     private var sawOppTurn = false
     private var lastOppSig: String? = null
+    private var lastSpokenMySig: String? = null
+    private var lastPonderKey: String? = null
+    @Volatile private var isSpeaking = false
 
     private val pollRunnable = Runnable { pollOnce() }
 
@@ -152,7 +155,7 @@ class MakhosOverlayService : AccessibilityService() {
                 } else {
                     ttsThai = true
                 }
-                engine.setSpeechRate(1.15f)
+                engine.setSpeechRate(1.28f)
                 engine.setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -160,9 +163,10 @@ class MakhosOverlayService : AccessibilityService() {
                         .build()
                 )
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) { }
+                    override fun onStart(utteranceId: String?) { isSpeaking = true }
 
                     override fun onDone(utteranceId: String?) {
+                        isSpeaking = false
                         scheduleReleaseAudioFocus(utteranceId, 150L)
                     }
 
@@ -192,6 +196,7 @@ class MakhosOverlayService : AccessibilityService() {
 
     private fun speak(text: String) {
         if (!ttsReady) return
+        isSpeaking = true
         mainHandler.post {
             try {
                 pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -239,6 +244,20 @@ class MakhosOverlayService : AccessibilityService() {
         } catch (_: Exception) { }
     }
 
+    private fun stopSpeakingNow() {
+        if (!isSpeaking) return
+        isSpeaking = false
+        mainHandler.post {
+            pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingSpeakRunnable = null
+            pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingReleaseRunnable = null
+            activeUtteranceId = null
+            try { tts?.stop() } catch (_: Exception) { }
+            releaseAudioFocusNow()
+        }
+    }
+
     private fun startAutoMode() {
         if (Build.VERSION.SDK_INT < 30) {
             showToast("ต้องใช้ Android 11+")
@@ -268,8 +287,7 @@ class MakhosOverlayService : AccessibilityService() {
         releaseAudioFocusNow()
         resetAllState()
     }
-
-    private fun resetAllState() {
+        private fun resetAllState() {
         prevThumb = null
         prevBotClockThumb = null
         prevTopClockThumb = null
@@ -288,8 +306,12 @@ class MakhosOverlayService : AccessibilityService() {
         prevPieceCount = 0
         oppKingCoords.clear()
         prevOppCoords = null
+        lastSpokenMySig = null
+        lastPonderKey = null
+        isSpeaking = false
     }
-        private fun showToast(msg: String) {
+
+    private fun showToast(msg: String) {
         mainHandler.post {
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
@@ -313,7 +335,7 @@ class MakhosOverlayService : AccessibilityService() {
         if (!autoRunning) return
         mainHandler.removeCallbacks(pollRunnable)
         val elapsed = System.currentTimeMillis() - lastShotAtMs
-        val waitMs = max(minDelayMs, 1050L - elapsed)
+        val waitMs = max(minDelayMs, 1010L - elapsed)
         mainHandler.postDelayed(pollRunnable, waitMs)
     }
 
@@ -398,6 +420,9 @@ class MakhosOverlayService : AccessibilityService() {
             prevPieceCount = 0
             oppKingCoords.clear()
             prevOppCoords = null
+            lastSpokenMySig = null
+            lastPonderKey = null
+            stopSpeakingNow()
             return
         }
         val topBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 0..3)
@@ -459,9 +484,12 @@ class MakhosOverlayService : AccessibilityService() {
         if (isOurTurn) {
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now)
         } else {
+            stopSpeakingNow()
             sawOppTurn = true
             lastSpokenKey = null
             lastSpokenText = null
+            lastSpokenMySig = null
+            ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         }
     }
 
@@ -492,8 +520,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return if (total > 0) hits * 100f / total else 0f
     }
-
-    private fun isGameIndyBoard(
+        private fun isGameIndyBoard(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -571,7 +598,8 @@ class MakhosOverlayService : AccessibilityService() {
 
         return halfCheckerOk(0..3) && halfCheckerOk(4..7)
     }
-        private fun handleOurTurn(
+
+    private fun handleOurTurn(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -602,6 +630,7 @@ class MakhosOverlayService : AccessibilityService() {
         applyOpponentKingTracking(board)
 
         val oppSig = buildOppSig(board)
+        val mySig = buildMySig(board)
 
         // If opponent's pieces changed since last frame, clear stale move locks immediately
         if (lastOppSig != null && oppSig != lastOppSig) {
@@ -612,6 +641,23 @@ class MakhosOverlayService : AccessibilityService() {
             lastCmdTo = null
             lastSpokenKey = null
             lastSpokenText = null
+            lastSpokenMySig = null
+        }
+
+        // INSTANT CUT-OFF: if ANY of our pieces moved since we spoke (even if user picked a different move!),
+        // cut TTS immediately and lock until opponent responds — ZERO re-speaking or wasted analysis!
+        if (lastSpokenMySig != null && mySig != lastSpokenMySig && (lastOppSig == null || oppSig == lastOppSig)) {
+            stopSpeakingNow()
+            waitingOppBoardSig = oppSig
+            waitingOppSinceMs = now
+            sawOppTurn = false
+            lastCmdFrom = null
+            lastCmdTo = null
+            lastSpokenKey = null
+            lastSpokenText = null
+            lastSpokenMySig = null
+            lastOppSig = oppSig
+            return
         }
         lastOppSig = oppSig
 
@@ -641,11 +687,13 @@ class MakhosOverlayService : AccessibilityService() {
             val srcPiece = board[cmdFrom.first][cmdFrom.second]
             val dstPiece = board[cmdTo.first][cmdTo.second]
             if (srcPiece == MakhosEngine.EMPTY && (dstPiece == MakhosEngine.P_MAN || dstPiece == MakhosEngine.P_KING)) {
+                stopSpeakingNow()
                 waitingOppBoardSig = oppSig
                 waitingOppSinceMs = now
                 sawOppTurn = false
                 lastSpokenKey = null
                 lastSpokenText = null
+                lastSpokenMySig = null
                 return
             }
         }
@@ -655,6 +703,7 @@ class MakhosOverlayService : AccessibilityService() {
         for ((gr, gc) in goldCells) {
             val p = board[gr][gc]
             if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
+                stopSpeakingNow()
                 return
             }
         }
@@ -700,11 +749,32 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenAtMs = System.currentTimeMillis()
         lastCmdFrom = move.fromRow to move.fromCol
         lastCmdTo = move.toRow to move.toCol
+        lastSpokenMySig = mySig
         sawOppTurn = false
         speak(speech)
     }
 
-    private fun applyOpponentKingTracking(board: Array<IntArray>) {
+    private fun ponderOnOpponentTurn(
+        bitmap: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float,
+        topBg: FloatArray,
+        botBg: FloatArray
+    ) {
+        val orange = lastKnownOrange ?: return
+        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
+        if (!isValidBoardState(board)) return
+        applyOpponentKingTracking(board)
+        val key = buildBoardKey(orange, board)
+        if (key == lastPonderKey) return
+        lastPonderKey = key
+        // Runs 600ms inside Android's 1-second screenshot cooldown -> 0ms delay on our clock,
+        // pre-fills Freed V2's 128 MB Hash table with opponent's replies & our counter-attacks!
+        FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = 600L)
+    }
+        private fun applyOpponentKingTracking(board: Array<IntArray>) {
         val curOpp = HashSet<Int>()
         for (r in 0..7) {
             for (c in 0..7) {
@@ -840,7 +910,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return PickResult(bestPick, bestEval, false)
     }
-        private fun scoreStyleMove(board: Array<IntArray>, move: MakhosEngine.Move, mode: String): Int {
+
+    private fun scoreStyleMove(board: Array<IntArray>, move: MakhosEngine.Move, mode: String): Int {
         var score = 0
         val afterUs = applyMove(board, move, forPlayer = true)
         val oppReplies = generateAllMoves(afterUs, forPlayer = false)
@@ -938,8 +1009,7 @@ class MakhosOverlayService : AccessibilityService() {
         next[move.toRow][move.toCol] = finalPiece
         return next
     }
-
-    private fun generateAllMoves(board: Array<IntArray>, forPlayer: Boolean): List<MakhosEngine.Move> {
+        private fun generateAllMoves(board: Array<IntArray>, forPlayer: Boolean): List<MakhosEngine.Move> {
         val captures = ArrayList<MakhosEngine.Move>()
         val myMan = if (forPlayer) MakhosEngine.P_MAN else MakhosEngine.O_MAN
         val myKing = if (forPlayer) MakhosEngine.P_KING else MakhosEngine.O_KING
@@ -1062,7 +1132,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return count
     }
-        private fun findSingleForcedMove(board: Array<IntArray>): MakhosEngine.Move? {
+
+    private fun findSingleForcedMove(board: Array<IntArray>): MakhosEngine.Move? {
         val captures = ArrayList<MakhosEngine.Move>()
         val dirs = arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
 
@@ -1221,8 +1292,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-
-    private fun findGoldBracketCells(
+        private fun findGoldBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1306,7 +1376,8 @@ class MakhosOverlayService : AccessibilityService() {
         val centerPct = if (centerPixels > 0) centerChanged * 100f / centerPixels else 0f
         return centerPct > 8.0f || fullPct > 14.0f
     }
-        private fun detectCellColorVote(
+
+    private fun detectCellColorVote(
         bmp: Bitmap,
         cellX: Float,
         cellY: Float,
@@ -1508,7 +1579,23 @@ class MakhosOverlayService : AccessibilityService() {
         return sb.toString()
     }
 
-    // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
+    private fun buildMySig(board: Array<IntArray>): String {
+        val sb = StringBuilder(32)
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                sb.append(
+                    when (board[r][c]) {
+                        MakhosEngine.P_MAN -> 'p'
+                        MakhosEngine.P_KING -> 'P'
+                        else -> '.'
+                    }
+                )
+            }
+        }
+        return sb.toString()
+    }
+        // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
     private val T_OM = intArrayOf(
         0x9C5D3D, 0x9E6040, 0xA4643F, 0xAD673A, 0xAF683A, 0xA86F44, 0xA16F48, 0xA2724C,
         0xA66544, 0xB16E47, 0xBE7948, 0xCA8E5D, 0xCA905E, 0xBD804D, 0xAE7548, 0xA97951,
@@ -1552,7 +1639,8 @@ class MakhosOverlayService : AccessibilityService() {
         0x814D33, 0x503424, 0x443A30, 0x76746C, 0x999790, 0xA29E98, 0x90867C, 0x725745,
         0x985A3B, 0x844F34, 0x5F3B27, 0x533A2A, 0x624C3D, 0x684E3E, 0x6E4A34, 0x885237
     )
-        private fun samplePatch8x8(
+
+    private fun samplePatch8x8(
         bmp: Bitmap,
         cellX: Float,
         cellY: Float,
