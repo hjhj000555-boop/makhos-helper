@@ -23,16 +23,23 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Install Android NDK
-        run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "ndk;26.3.11579264"
-
       - name: Clone Freed and build arm64-v8a binary
         run: |
+          set -e
+          NDK="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK=$(ls -d "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" "ndk;26.3.11579264"
+            NDK="$ANDROID_HOME/ndk/26.3.11579264"
+          fi
+          echo "Using NDK: $NDK"
+          CC=$(ls "$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang)
+
           git clone --depth 1 https://github.com/1112eee2/Freed.git /tmp/Freed
-          NDK="$ANDROID_HOME/ndk/26.3.11579264"
-          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           cd /tmp/Freed
           mkdir -p /tmp/freed_objs
           COMMON="-O3 -march=armv8-a -std=c17 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -Inative \
@@ -56,16 +63,16 @@ jobs:
             -DMAKHOS_FAST_SEARCH_MOVEGEN=1 -DMAKHOS_TT_PREFETCH=1 \
             -DMAKHOS_SPEEDPACK_V3=1 -DMAKHOS_SPEEDPACK_V3B=1 \
             -DMAKHOS_NNUE_SEARCH_CANDIDATE=0"
-          $CC $COMMON -fPIE -DMAKHOS_ISA_TIER=10 -DMAKHOS_NNUE_ALLOW_NON_AVX2=1 -DMAKHOS_USE_PEXT=0 \
+          "$CC" $COMMON -fPIE -DMAKHOS_ISA_TIER=10 -DMAKHOS_NNUE_ALLOW_NON_AVX2=1 -DMAKHOS_USE_PEXT=0 \
             -DFREED_TIER_ID=10 -DFREED_TIER_NAME=arm64-neon -DFREED_TIER_ENTRY=freed_tier_ops_arm64_neon \
             -c native/freed_tier_tu.c -o /tmp/freed_objs/tier_arm64-neon.o
           HOST="-O3 -march=armv8-a -std=c17 -D_GNU_SOURCE -Inative -fPIE -DFREED_HAS_TIER_ARM64_NEON=1"
           for f in freed_inflate freed_book freed_uci freed_main; do
-            $CC $HOST -c "native/${f}.c" -o "/tmp/freed_objs/${f}.o"
+            "$CC" $HOST -c "native/${f}.c" -o "/tmp/freed_objs/${f}.o"
           done
           OUT="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$OUT"
-          $CC -fPIE -pie /tmp/freed_objs/*.o -o "$OUT/libfreed.so" -lm -ldl
+          "$CC" -fPIE -pie /tmp/freed_objs/*.o -o "$OUT/libfreed.so" -lm -ldl
 
       - name: Download Freed opening book into assets
         run: |
