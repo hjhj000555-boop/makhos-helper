@@ -330,7 +330,131 @@ class MakhosOverlayService : AccessibilityService() {
         }
         updateNumbers(fromNum, destNums)
     }
-        private fun estimateHalfBg(
+        // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
+    private val T_OM = intArrayOf(
+        0x9C5D3D, 0x9E6040, 0xA4643F, 0xAD673A, 0xAF683A, 0xA86F44, 0xA16F48, 0xA2724C,
+        0xA66544, 0xB16E47, 0xBE7948, 0xCA8E5D, 0xCA905E, 0xBD804D, 0xAE7548, 0xA97951,
+        0xA86643, 0xB4784C, 0xA29C83, 0xA0AC9A, 0x95A899, 0x909A86, 0xAD7F56, 0xB2774B,
+        0xA96840, 0xBC8656, 0x86A59D, 0x78A7AA, 0x6AA2A6, 0x72A5A4, 0xB3926C, 0xBF7844,
+        0xA86A40, 0xCE874B, 0xB49872, 0xAA9777, 0xA29779, 0xA89879, 0xC98E5B, 0xBF7842,
+        0x935E3C, 0xC57638, 0xD69357, 0xD59E68, 0xD29C69, 0xD59762, 0xCE7C3F, 0xA86A3C,
+        0x8B5638, 0x96582D, 0xC57A3E, 0xDA985D, 0xDA995F, 0xD08549, 0xAC6431, 0x925A39,
+        0x965A3B, 0x804C2F, 0x844E27, 0xA26535, 0xA66838, 0x94582E, 0x885231, 0x925A3C
+    )
+
+    private val T_OK = intArrayOf(
+        0x926541, 0xA16A3E, 0xB57141, 0xB77242, 0xAA6439, 0xA16542, 0x946742, 0x967449,
+        0x9B6F42, 0xA0835E, 0xBF8A5E, 0xBE7C4B, 0xB27D51, 0xBC7849, 0xA3683A, 0x936E44,
+        0xB57746, 0xA28B70, 0xC48755, 0xAD8F6E, 0x8F9C8E, 0xB39D80, 0xC4895D, 0xAB6639,
+        0xC37A43, 0xA97B54, 0xCB834A, 0xAF8F6D, 0x759A9A, 0x779B9C, 0x9A9989, 0xAD6C46,
+        0xB36D39, 0xAB6737, 0xCF854B, 0xC28B5F, 0x9A8871, 0x69878A, 0x648B93, 0x947361,
+        0x8B5630, 0x925429, 0xC98048, 0xD09866, 0xBE845A, 0x9F7E64, 0x7E7A73, 0xA4694F,
+        0x7C4E33, 0x6A4026, 0xA65E2F, 0xCC8756, 0xC9885A, 0xBD6E45, 0xAD6241, 0xA25231,
+        0x8A5737, 0x75472E, 0x784324, 0x9B552E, 0xAF5F38, 0xAB522D, 0x984C29, 0x88492C
+    )
+
+    private val T_WM = intArrayOf(
+        0xA95A47, 0x9D5F4D, 0x926557, 0x7B6457, 0x6D6051, 0x735D4C, 0x805D45, 0x967150,
+        0x945A46, 0x876B5C, 0x888175, 0x858175, 0x787567, 0x6F6B5E, 0x675948, 0x87664A,
+        0x715442, 0x827F74, 0x8A8A7E, 0x838274, 0x7D7A6C, 0x736F61, 0x6D695C, 0x725944,
+        0x695748, 0x95958B, 0x898A7D, 0x8D8E81, 0x8A8A7C, 0x7B7769, 0x7C7A6E, 0x6C5746,
+        0x6C5544, 0xA09E94, 0x9C9C8E, 0x9B9C8D, 0x969686, 0x8D8A7C, 0x8E897C, 0x725844,
+        0x764E37, 0x8E8274, 0xA9A79A, 0xA7A899, 0xA1A192, 0x999588, 0x897C6D, 0x7C543D,
+        0x8D5437, 0x73513D, 0x87786B, 0x90887B, 0x8F8679, 0x877769, 0x785744, 0x8D563B,
+        0x945738, 0x804C31, 0x67442F, 0x6C5140, 0x6E5241, 0x6A4732, 0x7C4C32, 0x93583A
+    )
+
+    private val T_WK = intArrayOf(
+        0x956042, 0x705A48, 0x5B584C, 0x494A3C, 0x423F35, 0x605645, 0x8A694E, 0xA37C54,
+        0x6F5746, 0x646257, 0x4E4E43, 0x57564C, 0x64645A, 0x75756C, 0x7E786D, 0x837058,
+        0x6A665A, 0x4F4F46, 0x605F56, 0x71716A, 0x82827A, 0x8C8C83, 0x9A9A92, 0x97968C,
+        0x6F6E64, 0x4C4C44, 0x727269, 0x888880, 0xA2A29A, 0xA4A49C, 0x9E9F97, 0xBABAB4,
+        0x645D52, 0x52534A, 0x77786F, 0x95958C, 0xADADA4, 0xAEAEA6, 0xA6A79E, 0xB9B9B3,
+        0x5E4433, 0x464236, 0x6B6C63, 0x94968E, 0xACACA5, 0xAFAFA8, 0xACADA4, 0x9F9B90,
+        0x814D33, 0x503424, 0x443A30, 0x76746C, 0x999790, 0xA29E98, 0x90867C, 0x725745,
+        0x985A3B, 0x844F34, 0x5F3B27, 0x533A2A, 0x624C3D, 0x684E3E, 0x6E4A34, 0x885237
+    )
+
+    private fun samplePatch8x8(
+        bmp: Bitmap,
+        cellX: Float,
+        cellY: Float,
+        cellW: Float,
+        cellH: Float
+    ): FloatArray {
+        val margin = 0.08f
+        val x0 = cellX + cellW * margin
+        val y0 = cellY + cellH * margin
+        val spanW = cellW * (1f - 2f * margin)
+        val spanH = cellH * (1f - 2f * margin)
+        val out = FloatArray(64 * 3)
+        for (gy in 0 until 8) {
+            val py0 = (y0 + spanH * gy / 8f).toInt().coerceIn(0, bmp.height - 1)
+            val py1 = (y0 + spanH * (gy + 1) / 8f).toInt().coerceIn(py0 + 1, bmp.height)
+            for (gx in 0 until 8) {
+                val px0 = (x0 + spanW * gx / 8f).toInt().coerceIn(0, bmp.width - 1)
+                val px1 = (x0 + spanW * (gx + 1) / 8f).toInt().coerceIn(px0 + 1, bmp.width)
+                var sr = 0f
+                var sg = 0f
+                var sb = 0f
+                var cnt = 0
+                val sy = max(1, (py1 - py0) / 3)
+                val sx = max(1, (px1 - px0) / 3)
+                var yy = py0
+                while (yy < py1) {
+                    var xx = px0
+                    while (xx < px1) {
+                        val p = bmp.getPixel(xx, yy)
+                        sr += Color.red(p)
+                        sg += Color.green(p)
+                        sb += Color.blue(p)
+                        cnt++
+                        xx += sx
+                    }
+                    yy += sy
+                }
+                val idx = (gy * 8 + gx) * 3
+                val inv = if (cnt > 0) 1f / cnt else 0f
+                out[idx] = sr * inv
+                out[idx + 1] = sg * inv
+                out[idx + 2] = sb * inv
+            }
+        }
+        return out
+    }
+
+    private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
+        var meanP = 0f
+        var meanT = 0f
+        for (i in 0 until 64) {
+            val pIdx = i * 3
+            val c = tpl[i]
+            meanP += patch[pIdx] + patch[pIdx + 1] + patch[pIdx + 2]
+            meanT += ((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF)
+        }
+        meanP /= 192f
+        meanT /= 192f
+        var num = 0f
+        var denP = 0f
+        var denT = 0f
+        for (i in 0 until 64) {
+            val pIdx = i * 3
+            val c = tpl[i]
+            val pr = patch[pIdx] - meanP
+            val pg = patch[pIdx + 1] - meanP
+            val pb = patch[pIdx + 2] - meanP
+            val tr = ((c shr 16) and 0xFF) - meanT
+            val tg = ((c shr 8) and 0xFF) - meanT
+            val tb = (c and 0xFF) - meanT
+            num += pr * tr + pg * tg + pb * tb
+            denP += pr * pr + pg * pg + pb * pb
+            denT += tr * tr + tg * tg + tb * tb
+        }
+        val den = sqrt(denP * denT)
+        return if (den > 1e-4f) num / den else 0f
+    }
+
+    private fun estimateHalfBg(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -399,12 +523,11 @@ class MakhosOverlayService : AccessibilityService() {
         bg: FloatArray,
         playerOrange: Boolean
     ): Int {
-        // Inner 72% box (14% margin from all 4 edges) ignores green selection brackets [ ]
+        // 1) Occupancy gate (inner 72% box ignores green selection brackets [ ])
         val x0 = (cellX + cellW * 0.14f).toInt().coerceIn(0, bmp.width - 1)
         val x1 = (cellX + cellW * 0.86f).toInt().coerceIn(x0 + 1, bmp.width)
         val y0 = (cellY + cellH * 0.14f).toInt().coerceIn(0, bmp.height - 1)
         val y1 = (cellY + cellH * 0.86f).toInt().coerceIn(y0 + 1, bmp.height)
-
         val midX = (x0 + x1) / 2
         val midY = (y0 + y1) / 2
         val step = max(1, (x1 - x0) / 18)
@@ -417,16 +540,6 @@ class MakhosOverlayService : AccessibilityService() {
         var sumRSq = 0.0
         var centerCnt = 0
         var centerSatSum = 0.0
-        var darkCnt = 0
-        var darkLeft = 0
-        var darkRight = 0
-        var leftTotal = 0
-        var rightTotal = 0
-        var capCount = 0
-        var tlCap = 0
-        var trCap = 0
-        var blCap = 0
-        var brCap = 0
 
         var y = y0
         while (y < y1) {
@@ -440,35 +553,11 @@ class MakhosOverlayService : AccessibilityService() {
                 val mn = min(r, min(g, bl))
                 val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
 
-                val dr = abs(r - bg[0])
-                val dg = abs(g - bg[1])
-                val db = abs(bl - bg[2])
-                if (dr + dg + db > 55f) bgDiff++
-
+                if (abs(r - bg[0]) + abs(g - bg[1]) + abs(bl - bg[2]) > 55f) bgDiff++
                 if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
                 if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
-
                 sumR += r
                 sumRSq += r.toDouble() * r.toDouble()
-
-                val isDark = r < 70 && g < 70 && bl < 70
-                if (isDark) darkCnt++
-                if (x < midX) {
-                    leftTotal++
-                    if (isDark) darkLeft++
-                } else {
-                    rightTotal++
-                    if (isDark) darkRight++
-                }
-
-                // Orange cap pixels for row-independent diagonal stacked-cap King detection
-                if (r > 150 && (r - bl) > 50 && g in 50..185) {
-                    capCount++
-                    if (x < midX && y < midY) tlCap++
-                    else if (x >= midX && y < midY) trCap++
-                    else if (x < midX && y >= midY) blCap++
-                    else brCap++
-                }
 
                 val dx = abs(x - midX) / (max(1, x1 - x0).toFloat() * 0.5f)
                 val dy = abs(y - midY) / (max(1, y1 - y0).toFloat() * 0.5f)
@@ -476,7 +565,6 @@ class MakhosOverlayService : AccessibilityService() {
                     centerCnt++
                     centerSatSum += sat
                 }
-
                 total++
                 x += step
             }
@@ -484,84 +572,37 @@ class MakhosOverlayService : AccessibilityService() {
         }
 
         if (total == 0) return MakhosEngine.EMPTY
-        val bgDiffPct = bgDiff * 100f / total
-        // Filters out faded ghost caps (~44%) and faint brown rings (~6%)
-        if (bgDiffPct < 55f) return MakhosEngine.EMPTY
+        // Filters out empty squares, faded ghost caps (~44%), and faint rings (~6%)
+        if (bgDiff * 100f / total < 55f) return MakhosEngine.EMPTY
 
         val whitePct = whiteCnt * 100f / total
         val tealPct = tealCnt * 100f / total
         val meanR = sumR / total
         val stdR = sqrt(max(0.0, sumRSq / total - meanR * meanR))
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
-        val darkPct = darkCnt * 100f / total
-        val darkLeftPct = if (leftTotal > 0) darkLeft * 100f / leftTotal else 0f
-        val darkRightPct = if (rightTotal > 0) darkRight * 100f / rightTotal else 0f
-        val diagCapPct = if (capCount > 0) ((trCap + blCap) - (tlCap + brCap)) * 100f / capCount else 0f
+
+        // 2) 8x8 RGB Template Matching (immune to green brackets, board themes, and all 20+ skins)
+        val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH)
+        val sOM = nccRgb(patch, T_OM)
+        val sOK = nccRgb(patch, T_OK)
+        val sWM = nccRgb(patch, T_WM)
+        val sWK = nccRgb(patch, T_WK)
 
         val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
-        val isDefaultWhite = whitePct >= 5.0f && tealPct < 2.0f && centerSatAvg < 28.0
-
-        // Full-width middle band (x: 0%..100%, y: 28%..72%), ignoring green selection brackets [ ]
-        // Detects stacked 2-cap Kings whose lower cap juts out past the left edge of the square
-        val my0 = (cellY + cellH * 0.28f).toInt().coerceIn(0, bmp.height - 1)
-        val my1 = (cellY + cellH * 0.72f).toInt().coerceIn(my0 + 1, bmp.height)
-        val mx0 = cellX.toInt().coerceIn(0, bmp.width - 1)
-        val mx1 = (cellX + cellW).toInt().coerceIn(mx0 + 1, bmp.width)
-        val mw = mx1 - mx0
-        val leftCut = mx0 + max(1, (mw * 0.18f).toInt())
-        var midTotal = 0
-        var midDiffAll = 0
-        var midLeftTotal = 0
-        var midLeftDiff = 0
-        var occupiedCols = 0
-        val mStep = max(1, mw / 28)
-        val yStep = max(1, (my1 - my0) / 14)
-        var colX = mx0
-        while (colX < mx1) {
-            var colTot = 0
-            var colHit = 0
-            var yy = my0
-            while (yy < my1) {
-                val p = bmp.getPixel(colX, yy)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val bl = Color.blue(p)
-                val isBracket = (g - r) > 25 && (g - bl) > 25
-                val isDiff = !isBracket && (abs(r - bg[0]) + abs(g - bg[1]) + abs(bl - bg[2]) > 55f)
-                colTot++
-                midTotal++
-                if (isDiff) {
-                    colHit++
-                    midDiffAll++
-                }
-                if (colX < leftCut) {
-                    midLeftTotal++
-                    if (isDiff) midLeftDiff++
-                }
-                yy += yStep
-            }
-            if (colTot > 0 && colHit * 100f / colTot >= 25f) occupiedCols++
-            colX += mStep
-        }
-        val totalCols = max(1, (mx1 - mx0 + mStep - 1) / mStep)
-        val widthPct = occupiedCols * 100f / totalCols
-        val midTotalDiff = if (midTotal > 0) midDiffAll * 100f / midTotal else 0f
-        val midL = if (midLeftTotal > 0) midLeftDiff * 100f / midLeftTotal else 0f
-
-        val isOrangeKing = (widthPct >= 95f && midL >= 50f) || diagCapPct >= 2.0f
-        val isWhiteKing = (widthPct >= 95f && midTotalDiff >= 88f) ||
-            (darkLeftPct - darkRightPct) > 12.0f || darkPct > 24.0f
+        val isDefaultWhite = whitePct >= 5.0f && tealPct < 2.0f && centerSatAvg < 28.0 &&
+            max(sWM, sWK) >= 0.45f
+        val isOppWhiteKing = sWK >= 0.65f && sWK > sWM + 0.12f
 
         return if (playerOrange) {
             when {
-                isDefaultOrange -> if (isOrangeKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
-                else -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+                isDefaultOrange -> if (sOK > sOM) MakhosEngine.P_KING else MakhosEngine.P_MAN
+                else -> if (isOppWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
             }
         } else {
             when {
-                isDefaultWhite -> if (isWhiteKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
-                isDefaultOrange -> if (isOrangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
-                else -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+                isDefaultWhite -> if (sWK > sWM) MakhosEngine.P_KING else MakhosEngine.P_MAN
+                isDefaultOrange -> if (sOK > sOM) MakhosEngine.O_KING else MakhosEngine.O_MAN
+                else -> if (isOppWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
             }
         }
     }
