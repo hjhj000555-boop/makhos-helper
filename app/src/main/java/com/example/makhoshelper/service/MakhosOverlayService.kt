@@ -399,10 +399,10 @@ class MakhosOverlayService : AccessibilityService() {
         val h = bitmap.height.toFloat()
         val landscape = w > h
 
-        val boardLeft = if (landscape) w * 0.561f else 0f
-        val boardTop = if (landscape) 0f else h * 0.277f
-        val boardW = if (landscape) w * 0.429f else w
-        val boardH = if (landscape) h else w
+        val boardW = if (landscape) h * 0.970f else w
+        val boardH = if (landscape) h * 0.970f else w
+        val boardLeft = if (landscape) (w - boardW - h * 0.018f) else 0f
+        val boardTop = if (landscape) (h * 0.015f) else (h * 0.277f)
         val cellW = boardW / 8f
         val cellH = boardH / 8f
 
@@ -829,284 +829,33 @@ class MakhosOverlayService : AccessibilityService() {
         val pieceCount = countPieces(board)
         val isMaxSpeed = (currentThinkSpeed == MainActivity.SPEED_MAX)
 
-        if (currentPlayMode == MainActivity.MODE_FAST_WIN) {
-            val timeMs = if (isMaxSpeed) {
-                if (pieceCount <= 6) 2000L else 3200L
-            } else {
-                if (pieceCount <= 6) 800L else 1150L
-            }
-            val move = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
-                ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
-                ?: return null
-            return PickResult(move, move.score, isOpponentBlunder(move.score))
+        // All 3 modes now use 100% pure Freed V2 Grandmaster strength (+541 Elo + 4-piece Tablebase)
+        // with zero shallow Kotlin overrides, differing cleanly by Freed V2's native BookMode & depth:
+        val bookMode = when (currentPlayMode) {
+            MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
+            MainActivity.MODE_BALANCED -> "safe"
+            else -> "sharp"
         }
+        FreedUciEngine.setBookMode(bookMode)
 
-        // 1) Deep Freed V2 search first (populates 128 MB Hash for fast, deep candidate verification)
-        val baseTimeMs = if (isMaxSpeed) {
-            if (pieceCount <= 6) 1500L else 2100L
+        val timeMs = if (isMaxSpeed) {
+            when {
+                pieceCount <= 4 -> 900L   // 4-piece Tablebase solves instantly!
+                pieceCount <= 6 -> 1700L
+                else -> 2400L             // Deep 18-22 ply search without running out of clock
+            }
         } else {
-            if (pieceCount <= 6) 800L else 1200L
-        }
-        val freedBest = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = baseTimeMs)
-            ?: run {
-                val fallback = MakhosEngine.findBestMove(board, isPlayerTurn = true) ?: return null
-                return PickResult(fallback, fallback.score, false)
-            }
-
-        val blunder = isOpponentBlunder(freedBest.score)
-        // If opponent blundered: INSTANTLY punish with Freed V2's exact killer move (zero mercy!)
-        if (blunder) {
-            return PickResult(freedBest, freedBest.score, true)
-        }
-
-        // Keep opening book moves intact (16 pieces) and keep immediate 2+ multi-captures
-        if (pieceCount >= 16 || freedBest.captures.size >= 2) {
-            return PickResult(freedBest, freedBest.score, false)
-        }
-
-        val allMoves = generateAllMoves(board, forPlayer = true)
-        if (allMoves.size <= 1) return PickResult(freedBest, freedBest.score, false)
-
-        val freedStyle = scoreStyleMove(board, freedBest, currentPlayMode)
-        val candidates = allMoves
-            .filter { !(it.fromRow == freedBest.fromRow && it.fromCol == freedBest.fromCol && it.toRow == freedBest.toRow && it.toCol == freedBest.toCol) }
-            .map { it to scoreStyleMove(board, it, currentPlayMode) }
-            .filter { it.second >= freedStyle + 80 }
-            .sortedByDescending { it.second }
-            .take(2)
-
-        if (candidates.isEmpty()) return PickResult(freedBest, freedBest.score, false)
-
-        // 2) Verify top anti-trade / multi-capture-trap candidates deeply with Freed V2 (zero blunder!)
-        val isCombo = (currentPlayMode == MainActivity.MODE_COMBO_TRAP)
-        val freedScore = freedBest.score
-        val allowedMargin = if (isCombo) 30 else 15
-        val verifyMs = if (isMaxSpeed) 550L else 350L
-        var bestPick = freedBest
-        var bestEval = freedScore
-        var bestStyle = freedStyle
-
-        for ((cand, candStyle) in candidates) {
-            if (!autoRunning) return PickResult(freedBest, freedScore, false)
-            val afterUs = applyMove(board, cand, forPlayer = true)
-            val oppMoves = generateAllMoves(afterUs, forPlayer = false)
-            val ourVerifiedScore = if (oppMoves.isEmpty()) {
-                99999
-            } else {
-                val oppReply = FreedUciEngine.findBestMove(afterUs, isPlayerTurn = false, moveTimeMs = verifyMs)
-                    ?: continue
-                -oppReply.score
-            }
-
-            // Hard safety gate: NEVER pick a losing move and NEVER throw away a decisive win
-            val keepsWin = ourVerifiedScore >= 0 &&
-                ourVerifiedScore >= freedScore - allowedMargin &&
-                (freedScore < 250 || ourVerifiedScore >= 200)
-
-            if (keepsWin && candStyle > bestStyle) {
-                bestPick = cand
-                bestEval = ourVerifiedScore
-                bestStyle = candStyle
-            }
-        }
-        return PickResult(bestPick, bestEval, false)
-    }
-
-    private fun scoreStyleMove(board: Array<IntArray>, move: MakhosEngine.Move, mode: String): Int {
-        var score = 0
-        val afterUs = applyMove(board, move, forPlayer = true)
-        val oppReplies = generateAllMoves(afterUs, forPlayer = false)
-        if (oppReplies.isEmpty()) return 5000
-
-        val isComboMode = (mode == MainActivity.MODE_COMBO_TRAP)
-        val maxOppCap = oppReplies.maxOf { it.captures.size }
-        val oppMustCapture = oppReplies.all { it.captures.isNotEmpty() }
-
-        // Reward immediate multi-captures (especially when opponent cannot capture back!)
-        if (move.captures.size >= 2) {
-            score += move.captures.size * 450
-            if (maxOppCap == 0) score += 350
-        }
-
-        // Look ahead 2 plies to detect BOTH:
-        // (a) Forced bait-and-sweep multi-capture trap where opponent can't recapture after our sweep
-        // (b) Boring 1-for-1 trade initiation (even from a quiet move!)
-        var minNextCap = 99
-        var maxNextCap = 0
-        var cleanSweepTrap = oppMustCapture
-        for (opp in oppReplies.take(5)) {
-            val afterOpp = applyMove(afterUs, opp, forPlayer = false)
-            val ourNext = generateAllMoves(afterOpp, forPlayer = true)
-            val bestOurMove = ourNext.maxByOrNull { it.captures.size }
-            val bestCap = bestOurMove?.captures?.size ?: 0
-            if (bestCap < minNextCap) minNextCap = bestCap
-            if (bestCap > maxNextCap) maxNextCap = bestCap
-
-            if (bestOurMove != null && bestCap >= 2) {
-                val afterSweep = applyMove(afterOpp, bestOurMove, forPlayer = true)
-                val oppAfterSweep = generateAllMoves(afterSweep, forPlayer = false)
-                val oppCounter = oppAfterSweep.maxOfOrNull { it.captures.size } ?: 0
-                if (oppCounter > 0) cleanSweepTrap = false
-            } else {
-                cleanSweepTrap = false
-            }
-        }
-        if (minNextCap == 99) minNextCap = 0
-
-        if (oppMustCapture && minNextCap >= 2) {
-            // Forced trap: opponent must take 1, then we sweep 2+ in a row!
-            score += if (cleanSweepTrap) 1200 else 750
-        } else if (maxOppCap == 0) {
-            // Clean non-trading move: preserves ALL our pieces!
-            score += if (isComboMode) 320 else 200
-            if (isComboMode && maxNextCap >= 2) {
-                // Builds a multi-capture threat next turn without giving up a piece
-                score += 240
-            }
-        } else if (oppMustCapture && maxOppCap == 1 && maxNextCap <= 1) {
-            // Initiates a boring 1-for-1 trade -> heavily penalize in Combo Trap mode!
-            score -= if (isComboMode) 450 else 180
-        } else if (move.captures.size == 1 && maxOppCap >= 1) {
-            score -= if (isComboMode) 350 else 140
-        }
-
-        // Safe promotion to King without being recaptured
-        val movedPiece = board[move.fromRow][move.fromCol]
-        if (movedPiece == MakhosEngine.P_MAN && move.toRow == 0 && maxOppCap == 0) {
-            score += 240
-        }
-
-        // Solid diagonal formation & back-row defense (keeps pieces alive for big sweeps)
-        val drs = intArrayOf(1, 1)
-        val dcs = intArrayOf(-1, 1)
-        for (i in 0..1) {
-            val sr = move.toRow + drs[i]
-            val sc = move.toCol + dcs[i]
-            if (sr in 0..7 && sc in 0..7) {
-                val sp = afterUs[sr][sc]
-                if (sp == MakhosEngine.P_MAN || sp == MakhosEngine.P_KING) {
-                    score += 35
-                }
-            }
-        }
-        if (move.fromRow != 7 && afterUs[7].any { it == MakhosEngine.P_MAN }) {
-            score += 30
-        }
-        return score
-    }
-
-    private fun applyMove(board: Array<IntArray>, move: MakhosEngine.Move, forPlayer: Boolean): Array<IntArray> {
-        val next = Array(8) { r -> board[r].clone() }
-        val piece = next[move.fromRow][move.fromCol]
-        next[move.fromRow][move.fromCol] = MakhosEngine.EMPTY
-        for ((cr, cc) in move.captures) {
-            next[cr][cc] = MakhosEngine.EMPTY
-        }
-        val finalPiece = when {
-            forPlayer && piece == MakhosEngine.P_MAN && move.toRow == 0 -> MakhosEngine.P_KING
-            !forPlayer && piece == MakhosEngine.O_MAN && move.toRow == 7 -> MakhosEngine.O_KING
-            else -> piece
-        }
-        next[move.toRow][move.toCol] = finalPiece
-        return next
-    }
-        private fun generateAllMoves(board: Array<IntArray>, forPlayer: Boolean): List<MakhosEngine.Move> {
-        val captures = ArrayList<MakhosEngine.Move>()
-        val myMan = if (forPlayer) MakhosEngine.P_MAN else MakhosEngine.O_MAN
-        val myKing = if (forPlayer) MakhosEngine.P_KING else MakhosEngine.O_KING
-        val oppMan = if (forPlayer) MakhosEngine.O_MAN else MakhosEngine.P_MAN
-        val oppKing = if (forPlayer) MakhosEngine.O_KING else MakhosEngine.P_KING
-        val promoRow = if (forPlayer) 0 else 7
-        val manDirs = if (forPlayer) arrayOf(-1 to -1, -1 to 1) else arrayOf(1 to -1, 1 to 1)
-        val kingDirs = arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
-
-        fun dfsJumps(
-            fromR: Int,
-            fromC: Int,
-            r: Int,
-            c: Int,
-            king: Boolean,
-            path: MutableList<Pair<Int, Int>>,
-            caps: MutableList<Pair<Int, Int>>,
-            capSet: MutableSet<Int>
-        ) {
-            var extended = false
-            val dirs = if (king) kingDirs else manDirs
-            for ((dr, dc) in dirs) {
-                var nr = r + dr
-                var nc = c + dc
-                if (king) {
-                    while (nr in 0..7 && nc in 0..7 && (board[nr][nc] == MakhosEngine.EMPTY || (nr == fromR && nc == fromC))) {
-                        nr += dr
-                        nc += dc
-                    }
-                }
-                if (nr !in 0..7 || nc !in 0..7) continue
-                val p = board[nr][nc]
-                if (p != oppMan && p != oppKing) continue
-                val capKey = nr * 8 + nc
-                if (capSet.contains(capKey)) continue
-                val lr = nr + dr
-                val lc = nc + dc
-                if (lr !in 0..7 || lc !in 0..7) continue
-                val land = board[lr][lc]
-                if (land != MakhosEngine.EMPTY && !(lr == fromR && lc == fromC)) continue
-
-                extended = true
-                path.add(lr to lc)
-                caps.add(nr to nc)
-                capSet.add(capKey)
-                val promoted = !king && lr == promoRow
-                if (promoted) {
-                    captures.add(
-                        MakhosEngine.Move(fromR, fromC, lr, lc, ArrayList(caps), 0, ArrayList(path))
-                    )
-                } else {
-                    dfsJumps(fromR, fromC, lr, lc, king, path, caps, capSet)
-                }
-                capSet.remove(capKey)
-                caps.removeAt(caps.size - 1)
-                path.removeAt(path.size - 1)
-            }
-            if (!extended && caps.isNotEmpty()) {
-                captures.add(
-                    MakhosEngine.Move(fromR, fromC, r, c, ArrayList(caps), 0, ArrayList(path))
-                )
+            when {
+                pieceCount <= 4 -> 500L
+                pieceCount <= 6 -> 850L
+                else -> 1150L
             }
         }
 
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p == myMan || p == myKing) {
-                    dfsJumps(r, c, r, c, p == myKing, mutableListOf(r to c), mutableListOf(), HashSet())
-                }
-            }
-        }
-        if (captures.isNotEmpty()) return captures
-
-        val quiets = ArrayList<MakhosEngine.Move>()
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p != myMan && p != myKing) continue
-                val king = (p == myKing)
-                val dirs = if (king) kingDirs else manDirs
-                for ((dr, dc) in dirs) {
-                    var nr = r + dr
-                    var nc = c + dc
-                    while (nr in 0..7 && nc in 0..7 && board[nr][nc] == MakhosEngine.EMPTY) {
-                        quiets.add(
-                            MakhosEngine.Move(r, c, nr, nc, emptyList(), 0, listOf(r to c, nr to nc))
-                        )
-                        if (!king) break
-                        nr += dr
-                        nc += dc
-                    }
-                }
-            }
-        }
-        return quiets
+        val move = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
+            ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
+            ?: return null
+        return PickResult(move, move.score, isOpponentBlunder(move.score))
     }
 
     private fun isValidBoardState(board: Array<IntArray>): Boolean {
@@ -1890,7 +1639,7 @@ class MakhosOverlayService : AccessibilityService() {
         } else 0.0
 
         // Reject hollow previous-move ring (flat yellow/wood interior, no piece logo)
-        if (centerLumStd < 12.5 && whitePct < 2.0f && tealPct < 2.0f) return MakhosEngine.EMPTY
+        if (centerLumStd < 13.5 && whitePct < 2.0f && tealPct < 2.0f) return MakhosEngine.EMPTY
 
         // 2) 8x8 RGB Template Matching
         val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH)
