@@ -2,6 +2,8 @@ package com.example.makhoshelper.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.AudioAttributes
@@ -15,6 +17,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
+import com.example.makhoshelper.MainActivity
 import com.example.makhoshelper.engine.FreedUciEngine
 import com.example.makhoshelper.engine.MakhosEngine
 import java.util.Locale
@@ -57,6 +60,24 @@ class MakhosOverlayService : AccessibilityService() {
 
     private val pollRunnable = Runnable { pollOnce() }
 
+    private lateinit var prefs: SharedPreferences
+    @Volatile private var currentPlayMode: String = MainActivity.MODE_FAST_WIN
+
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+        when (key) {
+            MainActivity.KEY_ASSISTANT_ENABLED, MainActivity.KEY_ACTIVE_GAME -> {
+                mainHandler.post { syncAssistantState(sp) }
+            }
+            MainActivity.KEY_MAKHOS_MODE -> {
+                currentPlayMode = sp.getString(
+                    MainActivity.KEY_MAKHOS_MODE,
+                    MainActivity.MODE_FAST_WIN
+                ) ?: MainActivity.MODE_FAST_WIN
+                lastSpokenKey = null
+            }
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
@@ -69,8 +90,27 @@ class MakhosOverlayService : AccessibilityService() {
             .setOnAudioFocusChangeListener { }
             .build()
         FreedUciEngine.init(this)
+        prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        currentPlayMode = prefs.getString(
+            MainActivity.KEY_MAKHOS_MODE,
+            MainActivity.MODE_FAST_WIN
+        ) ?: MainActivity.MODE_FAST_WIN
+        prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         initTts()
-        startAutoMode()
+        // Pre-warm Freed V2 quietly so it is instant the moment user taps "เปิดตัวช่วย"
+        worker.execute { FreedUciEngine.warmup() }
+        syncAssistantState(prefs)
+    }
+
+    private fun syncAssistantState(sp: SharedPreferences) {
+        val enabled = sp.getBoolean(MainActivity.KEY_ASSISTANT_ENABLED, false)
+        val game = sp.getString(MainActivity.KEY_ACTIVE_GAME, "makhos") ?: "makhos"
+        val shouldRun = enabled && game == "makhos"
+        if (shouldRun && !autoRunning) {
+            startAutoMode()
+        } else if (!shouldRun && autoRunning) {
+            stopAutoMode()
+        }
     }
 
     private fun initTts() {
@@ -211,8 +251,7 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenText = null
         lastSpokenAtMs = 0L
     }
-
-    private fun showToast(msg: String) {
+        private fun showToast(msg: String) {
         mainHandler.post {
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
@@ -239,7 +278,8 @@ class MakhosOverlayService : AccessibilityService() {
         val waitMs = max(minDelayMs, 1050L - elapsed)
         mainHandler.postDelayed(pollRunnable, waitMs)
     }
-        private fun pollOnce() {
+
+    private fun pollOnce() {
         if (!autoRunning || pollInFlight) return
         pollInFlight = true
         lastShotAtMs = System.currentTimeMillis()
@@ -455,7 +495,11 @@ class MakhosOverlayService : AccessibilityService() {
         val forced = findSingleForcedMove(board)
         val move = forced ?: run {
             val pieceCount = countPieces(board)
-            val timeMs = if (pieceCount <= 6) 1200L else 1600L
+            val timeMs = when (currentPlayMode) {
+                MainActivity.MODE_COMBO_TRAP -> if (pieceCount <= 6) 1800L else 2500L
+                MainActivity.MODE_BALANCED -> if (pieceCount <= 6) 1400L else 1950L
+                else -> if (pieceCount <= 6) 1200L else 1600L
+            }
             FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
                 ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
         } ?: return
@@ -689,7 +733,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-        private fun sampleBoardThumb(
+
+    private fun sampleBoardThumb(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -711,8 +756,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return out
     }
-
-    private fun hasHeavyCenterOverlay(a: IntArray, b: IntArray): Boolean {
+        private fun hasHeavyCenterOverlay(a: IntArray, b: IntArray): Boolean {
         if (a.size != b.size) return false
         val size = 48
         val totalPixels = size * size
@@ -892,7 +936,8 @@ class MakhosOverlayService : AccessibilityService() {
         0x814D33, 0x503424, 0x443A30, 0x76746C, 0x999790, 0xA29E98, 0x90867C, 0x725745,
         0x985A3B, 0x844F34, 0x5F3B27, 0x533A2A, 0x624C3D, 0x684E3E, 0x6E4A34, 0x885237
     )
-        private fun samplePatch8x8(
+
+    private fun samplePatch8x8(
         bmp: Bitmap,
         cellX: Float,
         cellY: Float,
@@ -939,8 +984,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return out
     }
-
-    private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
+        private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
         var meanP = 0f
         var meanT = 0f
         for (i in 0 until 64) {
@@ -1146,6 +1190,11 @@ class MakhosOverlayService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            if (::prefs.isInitialized) {
+                prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+            }
+        } catch (_: Exception) { }
         stopAutoMode()
         try { tts?.shutdown() } catch (_: Exception) { }
         tts = null
