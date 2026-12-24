@@ -28,10 +28,14 @@ class MainActivity : AppCompatActivity() {
         const val KEY_ASSISTANT_ENABLED = "assistant_enabled"
         const val KEY_ACTIVE_GAME = "active_game"
         const val KEY_MAKHOS_MODE = "makhos_play_mode"
+        const val KEY_THINK_SPEED = "makhos_think_speed"
 
         const val MODE_FAST_WIN = "FAST_WIN"
         const val MODE_COMBO_TRAP = "COMBO_TRAP"
         const val MODE_BALANCED = "BALANCED"
+
+        const val SPEED_BLITZ = "BLITZ"
+        const val SPEED_MAX = "MAX"
     }
 
     private lateinit var hubScroll: ScrollView
@@ -47,6 +51,8 @@ class MainActivity : AppCompatActivity() {
 
     private val modeCards = LinkedHashMap<String, LinearLayout>()
     private val modeChecks = LinkedHashMap<String, TextView>()
+    private val speedCards = LinkedHashMap<String, LinearLayout>()
+    private val speedChecks = LinkedHashMap<String, TextView>()
 
     private var showingMakhosPage = false
 
@@ -460,6 +466,35 @@ class MainActivity : AppCompatActivity() {
             "รักษาหมากและคุมตำแหน่งสมดุลทั้งรุก-รับ ชนะ 100%"
         )
 
+        // Think Speed Selector (2 preset modes)
+        val speedHeader = TextView(this).apply {
+            text = "เลือกโหมดความเร็วในการคิด (จับหมากพลาดทั้ง 2 โหมด)"
+            setTextColor(Color.parseColor("#E5E5F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(10)
+            }
+        }
+        container.addView(speedHeader)
+
+        addSpeedOption(
+            container,
+            SPEED_BLITZ,
+            "⚡ เกมไว / บลิตซ์ (0.8–1.8 วิ)",
+            "เหมาะกับเกม 1 นาที • ออกเสียงไวไม่หมดเวลา + จับหมากพลาดลงโทษทันที"
+        )
+        addSpeedOption(
+            container,
+            SPEED_MAX,
+            "🧠 คิดเต็มพลัง (3–4 วิ)",
+            "เหมาะกับเกมเวลายาว • Freed V2 คิดลึกสุดขีด + จับหมากพลาดแล้วปิดเกมโหด"
+        )
+
         // Main Big Toggle Button
         toggleAssistantBtn = TextView(this).apply {
             text = "▶ เปิดตัวช่วยหมากฮอส"
@@ -544,6 +579,61 @@ class MainActivity : AppCompatActivity() {
         parent.addView(row)
     }
 
+    private fun addSpeedOption(parent: LinearLayout, speedKey: String, title: String, desc: String) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundBg("#15151E", "#262636", 14, 1)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+            setOnClickListener {
+                getPrefs().edit().putString(KEY_THINK_SPEED, speedKey).apply()
+                refreshUi()
+            }
+        }
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val titleTv = TextView(this).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        col.addView(titleTv)
+
+        val descTv = TextView(this).apply {
+            text = desc
+            setTextColor(Color.parseColor("#9292A8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(3), 0, 0)
+        }
+        col.addView(descTv)
+        row.addView(col)
+
+        val checkTv = TextView(this).apply {
+            text = ""
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E5B84B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                marginStart = dp(8)
+            }
+        }
+        row.addView(checkTv)
+
+        speedCards[speedKey] = row
+        speedChecks[speedKey] = checkTv
+        parent.addView(row)
+    }
+
     private fun onToggleAssistantClicked() {
         val prefs = getPrefs()
         val currentlyOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false)
@@ -572,10 +662,11 @@ class MainActivity : AppCompatActivity() {
         val permOk = isAccessibilityEnabled()
         val isOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false) && permOk
         val selectedMode = prefs.getString(KEY_MAKHOS_MODE, MODE_FAST_WIN) ?: MODE_FAST_WIN
+        val selectedSpeed = prefs.getString(KEY_THINK_SPEED, SPEED_BLITZ) ?: SPEED_BLITZ
 
         // Update Hub Page
         if (isOn) {
-            hubStatusText.text = "● กำลังทำงาน: หมากฮอสไทย (${modeShortName(selectedMode)})"
+            hubStatusText.text = "● กำลังทำงาน: หมากฮอสไทย (${modeShortName(selectedMode)} • ${speedShortName(selectedSpeed)})"
             hubStatusText.setTextColor(Color.parseColor("#34D399"))
             makhosHubBadge.text = "กำลังทำงาน"
             makhosHubBadge.setTextColor(Color.parseColor("#34D399"))
@@ -610,12 +701,23 @@ class MainActivity : AppCompatActivity() {
             modeChecks[key]?.text = if (active) "✓" else ""
         }
 
+        // Update Speed Cards
+        for ((key, card) in speedCards) {
+            val active = (key == selectedSpeed)
+            card.background = if (active) {
+                roundBg("#201C14", "#E5B84B", 14, 2)
+            } else {
+                roundBg("#15151E", "#262636", 14, 1)
+            }
+            speedChecks[key]?.text = if (active) "✓" else ""
+        }
+
         // Update Toggle Button
         if (isOn) {
             toggleAssistantBtn.text = "■ หยุดตัวช่วย (กำลังทำงาน)"
             toggleAssistantBtn.setTextColor(Color.WHITE)
             toggleAssistantBtn.background = roundBg("#DC2626", "#00000000", 16, 0)
-            activeHintText.text = "สถานะ: กำลังทำงาน • โหมด ${modeShortName(selectedMode)}"
+            activeHintText.text = "สถานะ: กำลังทำงาน • ${modeShortName(selectedMode)} • ${speedShortName(selectedSpeed)}"
             activeHintText.setTextColor(Color.parseColor("#34D399"))
         } else {
             toggleAssistantBtn.text = "▶ เปิดตัวช่วยหมากฮอส"
@@ -630,6 +732,11 @@ class MainActivity : AppCompatActivity() {
         MODE_COMBO_TRAP -> "กินรวดเหนือชั้น"
         MODE_BALANCED -> "บาลานซ์"
         else -> "ปิดเกมไว"
+    }
+
+    private fun speedShortName(speed: String): String = when (speed) {
+        SPEED_MAX -> "คิดเต็มพลัง 3–4 วิ"
+        else -> "บลิตซ์ 0.8–1.8 วิ"
     }
 
     private fun isAccessibilityEnabled(): Boolean {
