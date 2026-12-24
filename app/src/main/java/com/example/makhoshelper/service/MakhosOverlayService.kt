@@ -498,8 +498,56 @@ class MakhosOverlayService : AccessibilityService() {
         val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
         val isDefaultWhite = whitePct >= 15f && tealPct < 2.0f && centerSatAvg < 28.0
 
-        val isOrangeKing = diagCapPct >= 2.0f
-        val isWhiteKing = (darkLeftPct - darkRightPct) > 12.0f || darkPct > 24.0f
+        // Full-width middle band (x: 0%..100%, y: 28%..72%), ignoring green selection brackets [ ]
+        // Detects stacked 2-cap Kings whose lower cap juts out past the left edge of the square
+        val my0 = (cellY + cellH * 0.28f).toInt().coerceIn(0, bmp.height - 1)
+        val my1 = (cellY + cellH * 0.72f).toInt().coerceIn(my0 + 1, bmp.height)
+        val mx0 = cellX.toInt().coerceIn(0, bmp.width - 1)
+        val mx1 = (cellX + cellW).toInt().coerceIn(mx0 + 1, bmp.width)
+        val mw = mx1 - mx0
+        val leftCut = mx0 + max(1, (mw * 0.18f).toInt())
+        var midTotal = 0
+        var midDiffAll = 0
+        var midLeftTotal = 0
+        var midLeftDiff = 0
+        var occupiedCols = 0
+        val mStep = max(1, mw / 28)
+        val yStep = max(1, (my1 - my0) / 14)
+        var colX = mx0
+        while (colX < mx1) {
+            var colTot = 0
+            var colHit = 0
+            var yy = my0
+            while (yy < my1) {
+                val p = bmp.getPixel(colX, yy)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val bl = Color.blue(p)
+                val isBracket = (g - r) > 25 && (g - bl) > 25
+                val isDiff = !isBracket && (abs(r - bg[0]) + abs(g - bg[1]) + abs(bl - bg[2]) > 55f)
+                colTot++
+                midTotal++
+                if (isDiff) {
+                    colHit++
+                    midDiffAll++
+                }
+                if (colX < leftCut) {
+                    midLeftTotal++
+                    if (isDiff) midLeftDiff++
+                }
+                yy += yStep
+            }
+            if (colTot > 0 && colHit * 100f / colTot >= 25f) occupiedCols++
+            colX += mStep
+        }
+        val totalCols = max(1, (mx1 - mx0 + mStep - 1) / mStep)
+        val widthPct = occupiedCols * 100f / totalCols
+        val midTotalDiff = if (midTotal > 0) midDiffAll * 100f / midTotal else 0f
+        val midL = if (midLeftTotal > 0) midLeftDiff * 100f / midLeftTotal else 0f
+
+        val isOrangeKing = (widthPct >= 95f && midL >= 50f) || diagCapPct >= 2.0f
+        val isWhiteKing = (widthPct >= 95f && midTotalDiff >= 88f) ||
+            (darkLeftPct - darkRightPct) > 12.0f || darkPct > 24.0f
 
         return if (playerOrange) {
             when {
