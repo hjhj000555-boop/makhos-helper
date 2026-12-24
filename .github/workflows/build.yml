@@ -37,7 +37,7 @@ jobs:
             NDK="$ANDROID_HOME/ndk/26.3.11579264"
           fi
           echo "Using NDK: $NDK"
-          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
 
           git clone --depth 1 https://github.com/1112eee2/Freed.git /tmp/Freed
           cd /tmp/Freed
