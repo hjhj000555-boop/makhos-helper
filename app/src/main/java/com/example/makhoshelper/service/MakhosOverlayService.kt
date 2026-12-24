@@ -1324,6 +1324,7 @@ class MakhosOverlayService : AccessibilityService() {
         var total = 0
         var whiteCnt = 0
         var tealCnt = 0
+        var orangeCnt = 0
         var centerCnt = 0
         var centerSatSum = 0.0
 
@@ -1342,6 +1343,7 @@ class MakhosOverlayService : AccessibilityService() {
                     val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
                     if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
                     if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
+                    if (r > 170 && g in 60..175 && bl < 95 && (r - bl) > 95 && (r - g) > 35) orangeCnt++
                     val dx = abs(x - midX) / (max(1, x1 - x0).toFloat() * 0.5f)
                     val dy = abs(y - midY) / (max(1, y1 - y0).toFloat() * 0.5f)
                     if (dx < 0.45f && dy < 0.45f) {
@@ -1357,9 +1359,10 @@ class MakhosOverlayService : AccessibilityService() {
         if (total == 0) return 0
         val whitePct = whiteCnt * 100f / total
         val tealPct = tealCnt * 100f / total
+        val orangePct = orangeCnt * 100f / total
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
         return when {
-            tealPct >= 3.0f && whitePct < 10.0f -> 1
+            orangePct >= 12.0f && tealPct >= 3.0f && whitePct < 10.0f -> 1
             whitePct >= 3.5f && tealPct < 2.0f && centerSatAvg < 28.0 -> -1
             else -> 0
         }
@@ -1710,6 +1713,7 @@ class MakhosOverlayService : AccessibilityService() {
         var bgDiff = 0
         var whiteCnt = 0
         var tealCnt = 0
+        var orangeCnt = 0
         var sumR = 0.0
         var sumRSq = 0.0
         var centerCnt = 0
@@ -1736,6 +1740,7 @@ class MakhosOverlayService : AccessibilityService() {
                     if (abs(r - bg[0]) + abs(g - bg[1]) + abs(bl - bg[2]) > 55f) bgDiff++
                     if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
                     if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
+                    if (r > 170 && g in 60..175 && bl < 95 && (r - bl) > 95 && (r - g) > 35) orangeCnt++
                     sumR += r
                     sumRSq += r.toDouble() * r.toDouble()
 
@@ -1760,6 +1765,7 @@ class MakhosOverlayService : AccessibilityService() {
 
         val whitePct = whiteCnt * 100f / total
         val tealPct = tealCnt * 100f / total
+        val orangePct = orangeCnt * 100f / total
         val meanR = sumR / total
         val stdR = sqrt(max(0.0, sumRSq / total - meanR * meanR))
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
@@ -1778,7 +1784,7 @@ class MakhosOverlayService : AccessibilityService() {
         val sWM = nccRgb(patch, T_WM)
         val sWK = nccRgb(patch, T_WK)
 
-        val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
+        val isDefaultOrange = orangePct >= 12.0f && whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
         val isDefaultWhite = whitePct >= 3.5f && tealPct < 2.0f && centerSatAvg < 28.0
         val isOppWhiteKing = sWK >= 0.65f && sWK > sWM + 0.12f
 
