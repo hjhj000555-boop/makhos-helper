@@ -57,6 +57,8 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastSpokenKey: String? = null
     private var lastSpokenText: String? = null
     private var lastSpokenAtMs = 0L
+    private var lastMyCount = 0
+    private var lastOppCount = 0
     private var lastCmdFrom: Pair<Int, Int>? = null
     private var lastCmdTo: Pair<Int, Int>? = null
     private var waitingOppBoardSig: String? = null
@@ -296,6 +298,8 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenKey = null
         lastSpokenText = null
         lastSpokenAtMs = 0L
+        lastMyCount = 0
+        lastOppCount = 0
         lastCmdFrom = null
         lastCmdTo = null
         waitingOppBoardSig = null
@@ -331,7 +335,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    private fun scheduleNextPoll(minDelayMs: Long = 100L) {
+    private fun scheduleNextPoll(minDelayMs: Long = 60L) {
         if (!autoRunning) return
         mainHandler.removeCallbacks(pollRunnable)
         val elapsed = System.currentTimeMillis() - lastShotAtMs
@@ -410,6 +414,8 @@ class MakhosOverlayService : AccessibilityService() {
             prevWasOurTurn = null
             lastSpokenKey = null
             lastSpokenText = null
+            lastMyCount = 0
+            lastOppCount = 0
             lastCmdFrom = null
             lastCmdTo = null
             waitingOppBoardSig = null
@@ -486,9 +492,6 @@ class MakhosOverlayService : AccessibilityService() {
         } else {
             stopSpeakingNow()
             sawOppTurn = true
-            lastSpokenKey = null
-            lastSpokenText = null
-            lastSpokenMySig = null
             ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         }
     }
@@ -631,22 +634,23 @@ class MakhosOverlayService : AccessibilityService() {
 
         val oppSig = buildOppSig(board)
         val mySig = buildMySig(board)
+        val myCount = countMyPieces(board)
+        val oppCount = countOppPieces(board)
 
-        // If opponent's pieces changed since last frame, clear stale move locks immediately
-        if (lastOppSig != null && oppSig != lastOppSig) {
-            waitingOppBoardSig = null
-            waitingOppSinceMs = 0L
-            sawOppTurn = false
-            lastCmdFrom = null
-            lastCmdTo = null
-            lastSpokenKey = null
-            lastSpokenText = null
-            lastSpokenMySig = null
-        }
+        // 1) INSTANT CUT-OFF when WE moved (quiet move OR our capture — checked BEFORE opponent-change reset
+        //    so eating an enemy piece before the timer flips is NEVER mistaken for an opponent move!)
+        val weQuietMoved = lastSpokenMySig != null && mySig != lastSpokenMySig &&
+            (lastOppSig == null || oppSig == lastOppSig)
+        val weCaptured = lastSpokenMySig != null && mySig != lastSpokenMySig &&
+            myCount == lastMyCount && oppCount < lastOppCount
+        val cmdFrom = lastCmdFrom
+        val cmdTo = lastCmdTo
+        val executedSpokenCmd = cmdFrom != null && cmdTo != null && (now - lastSpokenAtMs <= 12000L) &&
+            (lastOppSig == null || oppSig == lastOppSig || oppCount < lastOppCount) &&
+            board[cmdFrom.first][cmdFrom.second] == MakhosEngine.EMPTY &&
+            (board[cmdTo.first][cmdTo.second] == MakhosEngine.P_MAN || board[cmdTo.first][cmdTo.second] == MakhosEngine.P_KING)
 
-        // INSTANT CUT-OFF: if ANY of our pieces moved since we spoke (even if user picked a different move!),
-        // cut TTS immediately and lock until opponent responds — ZERO re-speaking or wasted analysis!
-        if (lastSpokenMySig != null && mySig != lastSpokenMySig && (lastOppSig == null || oppSig == lastOppSig)) {
+        if (weQuietMoved || weCaptured || executedSpokenCmd) {
             stopSpeakingNow()
             waitingOppBoardSig = oppSig
             waitingOppSinceMs = now
@@ -657,17 +661,30 @@ class MakhosOverlayService : AccessibilityService() {
             lastSpokenText = null
             lastSpokenMySig = null
             lastOppSig = oppSig
+            lastMyCount = myCount
+            lastOppCount = oppCount
             return
+        }
+
+        // 2) If opponent's pieces genuinely changed, clear stale move locks immediately
+        if (lastOppSig != null && oppSig != lastOppSig) {
+            waitingOppBoardSig = null
+            waitingOppSinceMs = 0L
+            sawOppTurn = false
+            lastCmdFrom = null
+            lastCmdTo = null
+            lastSpokenKey = null
+            lastSpokenText = null
+            lastSpokenMySig = null
         }
         lastOppSig = oppSig
 
-        // Self-healing lock: while waiting for opponent after user executed our last move,
-        // stay silent until ANY of: (1) opponent pieces changed, (2) we saw opponent's turn
-        // and timer returned to us, or (3) 10s safety timeout.
+        // 3) Strict post-move lock: stay silent until opponent ACTUALLY moves (oppSig changes)
+        //    or 25s safety timeout — immune to 1-frame turn/bracket flickers!
         if (waitingOppBoardSig != null) {
             val oppMoved = (oppSig != waitingOppBoardSig)
-            val timedOut = (now - waitingOppSinceMs >= 10000L)
-            if (oppMoved || sawOppTurn || timedOut) {
+            val timedOut = (now - waitingOppSinceMs >= 25000L)
+            if (oppMoved || timedOut) {
                 waitingOppBoardSig = null
                 waitingOppSinceMs = 0L
                 sawOppTurn = false
@@ -676,30 +693,12 @@ class MakhosOverlayService : AccessibilityService() {
                 lastSpokenKey = null
                 lastSpokenText = null
             } else {
-                return
-            }
-        }
-
-        // Check if user ALREADY executed our last spoken move (only within 8s of speaking it)
-        val cmdFrom = lastCmdFrom
-        val cmdTo = lastCmdTo
-        if (cmdFrom != null && cmdTo != null && (now - lastSpokenAtMs <= 8000L)) {
-            val srcPiece = board[cmdFrom.first][cmdFrom.second]
-            val dstPiece = board[cmdTo.first][cmdTo.second]
-            if (srcPiece == MakhosEngine.EMPTY && (dstPiece == MakhosEngine.P_MAN || dstPiece == MakhosEngine.P_KING)) {
                 stopSpeakingNow()
-                waitingOppBoardSig = oppSig
-                waitingOppSinceMs = now
-                sawOppTurn = false
-                lastSpokenKey = null
-                lastSpokenText = null
-                lastSpokenMySig = null
                 return
             }
         }
 
-        // Non-locking gold-bracket guard: if OUR piece currently has the gold bracket [ ],
-        // we just moved it — skip this frame only so it can NEVER permanently mute future turns!
+        // 4) Gold-bracket guard: if OUR piece currently has the gold bracket [ ], we just moved it
         for ((gr, gc) in goldCells) {
             val p = board[gr][gc]
             if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
@@ -710,7 +709,7 @@ class MakhosOverlayService : AccessibilityService() {
 
         val boardKey = buildBoardKey(orange, board)
 
-        // Repeat the move every 5.0 seconds if user hasn't moved yet
+        // 5) Repeat every 5.0s ONLY while user has NOT moved yet on the exact same board
         if (boardKey == lastSpokenKey && lastSpokenText != null) {
             if (now - lastSpokenAtMs >= 5000L) {
                 lastSpokenAtMs = now
@@ -750,6 +749,8 @@ class MakhosOverlayService : AccessibilityService() {
         lastCmdFrom = move.fromRow to move.fromCol
         lastCmdTo = move.toRow to move.toCol
         lastSpokenMySig = mySig
+        lastMyCount = myCount
+        lastOppCount = oppCount
         sawOppTurn = false
         speak(speech)
     }
@@ -1128,6 +1129,32 @@ class MakhosOverlayService : AccessibilityService() {
         for (r in 0..7) {
             for (c in 0..7) {
                 if ((r + c) % 2 == 1 && board[r][c] != MakhosEngine.EMPTY) count++
+            }
+        }
+        return count
+    }
+
+    private fun countMyPieces(board: Array<IntArray>): Int {
+        var count = 0
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 == 1) {
+                    val p = board[r][c]
+                    if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) count++
+                }
+            }
+        }
+        return count
+    }
+
+    private fun countOppPieces(board: Array<IntArray>): Int {
+        var count = 0
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 == 1) {
+                    val p = board[r][c]
+                    if (p == MakhosEngine.O_MAN || p == MakhosEngine.O_KING) count++
+                }
             }
         }
         return count
