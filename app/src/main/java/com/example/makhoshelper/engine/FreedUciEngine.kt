@@ -17,6 +17,7 @@ object FreedUciEngine {
     private var reader: BufferedReader? = null
     private var initialized = false
     private val options = HashSet<String>()
+    @Volatile private var currentBookMode = "sharp"
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -25,6 +26,22 @@ object FreedUciEngine {
     @Synchronized
     fun warmup(): Boolean {
         return ensureStarted()
+    }
+
+    @Synchronized
+    fun setBookMode(mode: String) {
+        val clean = when (mode) {
+            "safe", "sharp", "sharp-varied" -> mode
+            else -> "sharp"
+        }
+        if (clean == currentBookMode) return
+        currentBookMode = clean
+        val w = writer ?: return
+        if (initialized && process?.isAlive == true) {
+            try {
+                setOpt(w, "BookMode", clean)
+            } catch (_: Exception) { }
+        }
     }
 
     @Synchronized
@@ -108,18 +125,18 @@ object FreedUciEngine {
             setOpt(w, "Hash", "128")
             if (bookFile != null) {
                 setOpt(w, "BookFile", bookFile.absolutePath)
-                setOpt(w, "BookMode", "sharp")
+                setOpt(w, "BookMode", currentBookMode)
                 setOpt(w, "OwnBook", "true")
             }
             if (nnueFile != null) {
-                for (opt in listOf("EvalFile", "NNUEFile", "NnueFile", "UseNNUE")) {
+                for (opt in listOf("NnueFile", "EvalFile", "NNUEFile", "UseNNUE")) {
                     if (options.contains(opt)) {
                         setOpt(w, opt, if (opt == "UseNNUE") "true" else nnueFile.absolutePath)
                     }
                 }
             }
             if (tb4File != null) {
-                for (opt in listOf("TbPath", "TBPath", "TablebasePath", "SyzygyPath")) {
+                for (opt in listOf("ClocklessTbDir", "TbPath", "TBPath", "TablebasePath", "SyzygyPath")) {
                     if (options.contains(opt)) {
                         setOpt(w, opt, ctx.filesDir.absolutePath)
                     }
@@ -141,7 +158,7 @@ object FreedUciEngine {
                 return false
             }
             initialized = true
-            Log.i(TAG, "Freed V2 UCI ready (threads=$threads, hash=128MB, book=${bookFile != null}, nnue=${nnueFile != null})")
+            Log.i(TAG, "Freed V2 UCI ready (threads=$threads, hash=128MB, book=${bookFile != null}, nnue=${nnueFile != null}, tb4=${tb4File != null})")
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start Freed UCI", e)
