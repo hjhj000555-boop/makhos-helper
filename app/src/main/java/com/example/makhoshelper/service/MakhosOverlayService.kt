@@ -5,9 +5,11 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.media.AudioAttributes
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -16,8 +18,9 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
 import android.widget.Toast
-import com.example.makhoshelper.engine.MakhosEngine
 import com.example.makhoshelper.engine.FreedUciEngine
+import com.example.makhoshelper.engine.MakhosEngine
+import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -31,56 +34,122 @@ class MakhosOverlayService : AccessibilityService() {
     private val mainExecutor = Executor { command -> mainHandler.post(command) }
     private val worker = Executors.newSingleThreadExecutor()
 
-    private var scanButton: TextView? = null
-    private var colorButton: TextView? = null
-    private var fromPill: TextView? = null
-    private var toPill: TextView? = null
+    private var toggleButton: TextView? = null
+    private var toggleParams: WindowManager.LayoutParams? = null
 
-    private var scanParams: WindowManager.LayoutParams? = null
-    private var colorParams: WindowManager.LayoutParams? = null
-    private var fromParams: WindowManager.LayoutParams? = null
-    private var toParams: WindowManager.LayoutParams? = null
+    private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    @Volatile private var ttsThai = true
 
-    private var playerOrange: Boolean? = null
-    private var scanning = false
+    @Volatile private var autoRunning = false
+    private var pollInFlight = false
+    private var lastShotAtMs = 0L
+
+    private var prevThumb: IntArray? = null
+    private var prevWasOurTurn: Boolean? = null
+    private var lastKnownOrange: Boolean? = null
+    private var lastOurTurnAtMs = 0L
+
+    private var lastSpokenKey: String? = null
+    private var lastSpokenText: String? = null
+    private var lastSpokenAtMs = 0L
+    private var plannedOppKey: String? = null
+
+    private val pollRunnable = Runnable { pollOnce() }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         FreedUciEngine.init(this)
+        initTts()
         createOverlays()
-        showToast("พร้อมทำงาน · เลือกสีก่อนสแกน")
+        showToast("พร้อมทำงาน · กดปุ่ม เริ่ม เพื่อเปิดโหมดเสียง")
+    }
+
+    private fun initTts() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val engine = tts ?: return@TextToSpeech
+                val thRes = engine.setLanguage(Locale("th", "TH"))
+                if (thRes == TextToSpeech.LANG_MISSING_DATA || thRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.setLanguage(Locale.US)
+                    ttsThai = false
+                } else {
+                    ttsThai = true
+                }
+                engine.setSpeechRate(1.15f)
+                engine.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                ttsReady = true
+            }
+        }
+    }
+
+    private fun speak(text: String) {
+        if (!ttsReady) return
+        mainHandler.post {
+            try {
+                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "makhos_${System.currentTimeMillis()}")
+            } catch (_: Exception) { }
+        }
     }
 
     private fun createOverlays() {
-        scanParams = floatingParams(dp(18), dp(112))
-        scanButton = makeFloatingButton("สแกน", scanParams!!) {
-            if (playerOrange == null) showToast("เลือกสีก่อน!")
-            else scanBoard()
+        toggleParams = floatingParams(dp(18), dp(112))
+        toggleButton = makeFloatingButton("เริ่ม", toggleParams!!) {
+            if (autoRunning) stopAutoMode() else startAutoMode()
         }
-        wm.addView(scanButton, scanParams)
+        wm.addView(toggleButton, toggleParams)
+        updateToggleButton()
+    }
 
-        colorParams = floatingParams(dp(18), dp(166))
-        colorButton = makeFloatingButton("เลือกสีก่อน!", colorParams!!) {
-            playerOrange = when (playerOrange) {
-                null -> true
-                true -> false
-                false -> true
-            }
-            updateColorButton()
-            showToast("ล็อกสี: ${lockedLabel()}")
+    private fun startAutoMode() {
+        if (Build.VERSION.SDK_INT < 30) {
+            showToast("ต้องใช้ Android 11+")
+            return
         }
-        wm.addView(colorButton, colorParams)
-        updateColorButton()
+        if ((serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0) {
+            showToast("เปิด canTakeScreenshot ใน config ก่อน")
+            return
+        }
+        autoRunning = true
+        resetAllState()
+        updateToggleButton()
+        scheduleNextPoll(150L)
+    }
 
-        // Two separate, independently draggable stealth black numbers (no background, no border, no shadow)
-        fromParams = floatingParams(dp(18), dp(224))
-        fromPill = makeStealthNumber("--", fromParams!!)
-        wm.addView(fromPill, fromParams)
+    private fun stopAutoMode() {
+        autoRunning = false
+        mainHandler.removeCallbacks(pollRunnable)
+        try { tts?.stop() } catch (_: Exception) { }
+        resetAllState()
+        updateToggleButton()
+    }
 
-        toParams = floatingParams(dp(72), dp(224))
-        toPill = makeStealthNumber("--", toParams!!)
-        wm.addView(toPill, toParams)
+    private fun resetAllState() {
+        prevThumb = null
+        prevWasOurTurn = null
+        lastKnownOrange = null
+        lastOurTurnAtMs = 0L
+        lastSpokenKey = null
+        lastSpokenText = null
+        lastSpokenAtMs = 0L
+        plannedOppKey = null
+    }
+
+    private fun updateToggleButton() {
+        val b = toggleButton ?: return
+        if (autoRunning) {
+            b.text = "หยุด"
+            b.setBackgroundColor(Color.argb(235, 27, 94, 32))
+        } else {
+            b.text = "เริ่ม"
+            b.setBackgroundColor(Color.argb(235, 35, 35, 35))
+        }
     }
 
     private fun floatingParams(x0: Int, y0: Int) = WindowManager.LayoutParams(
@@ -104,28 +173,10 @@ class MakhosOverlayService : AccessibilityService() {
             text = label
             textSize = 12f
             setTextColor(Color.WHITE)
-            setPadding(dp(13), dp(9), dp(13), dp(9))
+            setPadding(dp(14), dp(9), dp(14), dp(9))
             setBackgroundColor(Color.argb(235, 35, 35, 35))
             elevation = dp(8).toFloat()
             setOnClickListener { click() }
-        }
-        installDrag(v, params)
-        return v
-    }
-
-    private fun makeStealthNumber(
-        initial: String,
-        params: WindowManager.LayoutParams
-    ): TextView {
-        val v = TextView(this).apply {
-            text = initial
-            textSize = 14f
-            setTextColor(Color.BLACK)
-            setBackgroundColor(Color.TRANSPARENT)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            elevation = 0f
-            stateListAnimator = null
-            setOnClickListener { }
         }
         installDrag(v, params)
         return v
@@ -173,125 +224,87 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    private fun updateColorButton() {
-        val b = colorButton ?: return
-        when (playerOrange) {
-            null -> {
-                b.text = "เลือกสีก่อน!"
-                b.setBackgroundColor(Color.argb(235, 198, 40, 40))
-            }
-            true -> {
-                b.text = "เรา:ส้ม"
-                b.setBackgroundColor(Color.argb(235, 230, 100, 10))
-            }
-            false -> {
-                b.text = "เรา:ขาว"
-                b.setBackgroundColor(Color.argb(235, 110, 110, 110))
-            }
-        }
-    }
-
-    private fun lockedLabel(): String = when (playerOrange) {
-        true -> "ส้ม"
-        false -> "ขาว"
-        null -> "ยังไม่เลือกสี"
-    }
-
-    private fun setOverlayVisible(visible: Boolean) {
-        val vis = if (visible) View.VISIBLE else View.INVISIBLE
-        scanButton?.visibility = vis
-        colorButton?.visibility = vis
-        fromPill?.visibility = vis
-        toPill?.visibility = vis
-    }
-
-    private fun updateNumbers(fromText: String, toText: String) {
-        mainHandler.post {
-            fromPill?.text = fromText
-            toPill?.text = toText
-        }
-    }
-
     private fun showToast(msg: String) {
         mainHandler.post {
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun boardNum(r: Int, c: Int): Int {
+    private fun boardNum(r: Int, c: Int, playerOrange: Boolean): Int {
         val idx = r * 4 + c / 2 + 1
-        return if (playerOrange == false) 33 - idx else idx
+        return if (!playerOrange) 33 - idx else idx
+    }
+
+    private fun formatMoveSpeech(move: MakhosEngine.Move, orange: Boolean): String {
+        val joiner = if (ttsThai) " ไป " else " to "
+        return if (move.path.size > 2) {
+            move.path.joinToString(joiner) { boardNum(it.first, it.second, orange).toString() }
+        } else {
+            "${boardNum(move.fromRow, move.fromCol, orange)}$joiner${boardNum(move.toRow, move.toCol, orange)}"
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-        private fun scanBoard() {
-        if (playerOrange == null) {
-            showToast("เลือกสีก่อน!")
-            return
-        }
-        if (scanning) return
-        if (Build.VERSION.SDK_INT < 30) {
-            showToast("ต้องใช้ Android 11+")
-            return
-        }
-        if ((serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0) {
-            showToast("เปิด canTakeScreenshot ใน config ก่อน")
-            return
-        }
-
-        scanning = true
-        setOverlayVisible(false)
-        mainHandler.postDelayed({
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                mainExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        setOverlayVisible(true)
-                        var hardware: Bitmap? = null
-                        try {
-                            hardware = Bitmap.wrapHardwareBuffer(
-                                screenshot.hardwareBuffer,
-                                screenshot.colorSpace
-                            )
-                            val bitmap = hardware?.copy(Bitmap.Config.ARGB_8888, false)
-                            try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
-                            if (bitmap == null) {
-                                showToast("อ่านภาพหน้าจอไม่สำเร็จ")
-                                scanning = false
-                                return
-                            }
-                            worker.execute {
-                                try {
-                                    analyzeScreenshot(bitmap)
-                                } catch (e: Exception) {
-                                    showToast("ประมวลผลไม่ได้: ${e.javaClass.simpleName}")
-                                    updateNumbers("--", "--")
-                                } finally {
-                                    bitmap.recycle()
-                                    mainHandler.post { scanning = false }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
-                            setOverlayVisible(true)
-                            scanning = false
-                            showToast("ประมวลผลไม่ได้: ${e.javaClass.simpleName}")
-                        }
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        setOverlayVisible(true)
-                        scanning = false
-                        showToast("จับภาพไม่สำเร็จ: $errorCode")
-                    }
-                }
-            )
-        }, 200L)
+        private fun scheduleNextPoll(minDelayMs: Long = 100L) {
+        if (!autoRunning) return
+        mainHandler.removeCallbacks(pollRunnable)
+        val elapsed = System.currentTimeMillis() - lastShotAtMs
+        val waitMs = max(minDelayMs, 1050L - elapsed)
+        mainHandler.postDelayed(pollRunnable, waitMs)
     }
 
-    private fun analyzeScreenshot(bitmap: Bitmap) {
-        val orange = playerOrange ?: return
+    private fun pollOnce() {
+        if (!autoRunning || pollInFlight) return
+        pollInFlight = true
+        lastShotAtMs = System.currentTimeMillis()
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    var hardware: Bitmap? = null
+                    try {
+                        hardware = Bitmap.wrapHardwareBuffer(
+                            screenshot.hardwareBuffer,
+                            screenshot.colorSpace
+                        )
+                        val bitmap = hardware?.copy(Bitmap.Config.ARGB_8888, false)
+                        try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+                        if (bitmap == null || !autoRunning) {
+                            bitmap?.recycle()
+                            pollInFlight = false
+                            scheduleNextPoll()
+                            return
+                        }
+                        worker.execute {
+                            try {
+                                processAutoFrame(bitmap)
+                            } catch (_: Exception) {
+                            } finally {
+                                bitmap.recycle()
+                                mainHandler.post {
+                                    pollInFlight = false
+                                    scheduleNextPoll()
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+                        pollInFlight = false
+                        scheduleNextPoll()
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    pollInFlight = false
+                    scheduleNextPoll(1150L)
+                }
+            }
+        )
+    }
+
+    private fun processAutoFrame(bitmap: Bitmap) {
+        if (!autoRunning) return
         val w = bitmap.width.toFloat()
         val h = bitmap.height.toFloat()
         val landscape = w > h
@@ -303,9 +316,138 @@ class MakhosOverlayService : AccessibilityService() {
         val cellW = boardW / 8f
         val cellH = boardH / 8f
 
+        // 1) Green corner brackets [ ] appear ONLY on our turn around OUR movable pieces
+        val bracketCells = findGreenBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
+        val isOurTurn = bracketCells.isNotEmpty()
+
+        // 2) Pixel stability filter — waits until explosion smoke & "2 COMBO" vanish completely
+        val curThumb = sampleBoardThumb(bitmap, boardLeft, boardTop, boardW, boardH)
+        val prev = prevThumb
+        val turnChanged = (prevWasOurTurn != null && prevWasOurTurn != isOurTurn)
+        prevThumb = curThumb
+        prevWasOurTurn = isOurTurn
+        if (prev == null || turnChanged || !isThumbStable(prev, curThumb)) {
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (isOurTurn) {
+            handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells, now)
+        } else {
+            handleOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, now)
+        }
+    }
+
+    private fun handleOurTurn(
+        bitmap: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float,
+        bracketCells: List<Pair<Int, Int>>,
+        now: Long
+    ) {
+        val orange = detectPlayerOrange(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
+        lastKnownOrange = orange
+        lastOurTurnAtMs = now
+        plannedOppKey = null
+
+        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, orange)
+        val boardKey = buildBoardKey(orange, board)
+
+        // Repeat the move every 2.8 seconds if user hasn't moved yet
+        if (boardKey == lastSpokenKey && lastSpokenText != null) {
+            if (now - lastSpokenAtMs >= 2800L) {
+                lastSpokenAtMs = now
+                speak(lastSpokenText!!)
+            }
+            return
+        }
+
+        val move = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = 2200L)
+            ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
+            ?: return
+        if (!autoRunning) return
+
+        val moveSpeech = formatMoveSpeech(move, orange)
+        val speech = if (move.captures.size >= 2 && ttsThai) {
+            "กิน ${move.captures.size} ต่อ $moveSpeech"
+        } else {
+            moveSpeech
+        }
+
+        lastSpokenKey = boardKey
+        lastSpokenText = speech
+        lastSpokenAtMs = System.currentTimeMillis()
+        speak(speech)
+    }
+
+    private fun handleOpponentTurn(
+        bitmap: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float,
+        now: Long
+    ) {
+        // Clear our-turn repeat cache so next turn speaks fresh
+        lastSpokenKey = null
+        lastSpokenText = null
+
+        val orange = lastKnownOrange ?: return
+        if (lastOurTurnAtMs == 0L || now - lastOurTurnAtMs > 90_000L) return
+
+        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, orange)
+        var pCnt = 0
+        var oCnt = 0
+        for (r in 0..7) {
+            for (c in 0..7) {
+                val v = board[r][c]
+                if (v > 0) pCnt++ else if (v < 0) oCnt++
+            }
+        }
+        if (pCnt !in 1..8 || oCnt !in 1..8) return
+
+        val oppKey = buildBoardKey(orange, board)
+        if (oppKey == plannedOppKey) return
+        plannedOppKey = oppKey
+
+        // Predict opponent's best reply, then our planned follow-up move
+        val oppMove = FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = 700L)
+            ?: MakhosEngine.findBestMove(board, isPlayerTurn = false)
+            ?: return
+        if (!autoRunning) return
+
+        val afterOpp = applyMoveCopy(board, oppMove, isPlayer = false)
+        val nextMove = FreedUciEngine.findBestMove(afterOpp, isPlayerTurn = true, moveTimeMs = 900L)
+            ?: MakhosEngine.findBestMove(afterOpp, isPlayerTurn = true)
+            ?: return
+        if (!autoRunning) return
+
+        val planMove = formatMoveSpeech(nextMove, orange)
+        val planSpeech = if (ttsThai) {
+            when {
+                nextMove.captures.size >= 2 -> "ข้างหน้า เราจะกิน ${nextMove.captures.size} · $planMove"
+                nextMove.captures.size == 1 -> "แผนข้างหน้า กิน 1 · $planMove"
+                else -> "แผนข้างหน้า $planMove"
+            }
+        } else {
+            if (nextMove.captures.size >= 2) "Next capture ${nextMove.captures.size} $planMove"
+            else "Next plan $planMove"
+        }
+        speak(planSpeech)
+    }
+
+    private fun readBoard(
+        bitmap: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float,
+        orange: Boolean
+    ): Array<IntArray> {
         val topBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 0..3)
         val botBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 4..7)
-
         val board = Array(8) { IntArray(8) { MakhosEngine.EMPTY } }
         for (r in 0..7) {
             val bg = if (r <= 3) topBg else botBg
@@ -316,22 +458,139 @@ class MakhosOverlayService : AccessibilityService() {
                 board[r][c] = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, orange)
             }
         }
+        return board
+    }
 
-        val move = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = 4500L)
-            ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
-        if (move == null) {
-            updateNumbers("--", "--")
-            showToast("ไม่มีตาเดินที่ถูกกติกา")
-            return
+    private fun applyMoveCopy(
+        board: Array<IntArray>,
+        move: MakhosEngine.Move,
+        isPlayer: Boolean
+    ): Array<IntArray> {
+        val copy = Array(8) { r -> board[r].copyOf() }
+        var piece = copy[move.fromRow][move.fromCol]
+        copy[move.fromRow][move.fromCol] = MakhosEngine.EMPTY
+        for ((cr, cc) in move.captures) {
+            copy[cr][cc] = MakhosEngine.EMPTY
         }
+        if (isPlayer && piece == MakhosEngine.P_MAN && move.toRow == 0) {
+            piece = MakhosEngine.P_KING
+        } else if (!isPlayer && piece == MakhosEngine.O_MAN && move.toRow == 7) {
+            piece = MakhosEngine.O_KING
+        }
+        copy[move.toRow][move.toCol] = piece
+        return copy
+    }
+        private fun findGreenBracketCells(
+        bmp: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float
+    ): List<Pair<Int, Int>> {
+        val result = ArrayList<Pair<Int, Int>>()
+        val dxs = floatArrayOf(0.06f, 0.10f, 0.90f, 0.94f)
+        val dys = floatArrayOf(0.06f, 0.10f, 0.14f, 0.86f, 0.90f, 0.94f)
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                val cx = boardLeft + c * cellW
+                val cy = boardTop + r * cellH
+                var gCnt = 0
+                for (dx in dxs) {
+                    val x = (cx + cellW * dx).toInt().coerceIn(0, bmp.width - 1)
+                    for (dy in dys) {
+                        val y = (cy + cellH * dy).toInt().coerceIn(0, bmp.height - 1)
+                        val p = bmp.getPixel(x, y)
+                        val rr = Color.red(p)
+                        val gg = Color.green(p)
+                        val bb = Color.blue(p)
+                        if (gg > 155 && gg - rr > 55 && gg - bb > 55) gCnt++
+                    }
+                }
+                if (gCnt >= 3) result.add(r to c)
+            }
+        }
+        return result
+    }
 
-        val fromNum = boardNum(move.fromRow, move.fromCol).toString()
-        val destNums = if (move.path.size > 2) {
-            move.path.drop(1).joinToString(",") { boardNum(it.first, it.second).toString() }
-        } else {
-            boardNum(move.toRow, move.toCol).toString()
+    private fun sampleBoardThumb(
+        bmp: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        boardW: Float,
+        boardH: Float
+    ): IntArray {
+        val size = 48
+        val out = IntArray(size * size * 3)
+        var idx = 0
+        for (gy in 0 until size) {
+            val y = (boardTop + boardH * (gy + 0.5f) / size).toInt().coerceIn(0, bmp.height - 1)
+            for (gx in 0 until size) {
+                val x = (boardLeft + boardW * (gx + 0.5f) / size).toInt().coerceIn(0, bmp.width - 1)
+                val p = bmp.getPixel(x, y)
+                out[idx++] = Color.red(p)
+                out[idx++] = Color.green(p)
+                out[idx++] = Color.blue(p)
+            }
         }
-        updateNumbers(fromNum, destNums)
+        return out
+    }
+
+    private fun isThumbStable(a: IntArray, b: IntArray): Boolean {
+        if (a.size != b.size) return false
+        val pixels = a.size / 3
+        var sumDiff = 0L
+        var changed = 0
+        var i = 0
+        while (i < a.size) {
+            val dr = abs(a[i] - b[i])
+            val dg = abs(a[i + 1] - b[i + 1])
+            val db = abs(a[i + 2] - b[i + 2])
+            sumDiff += dr + dg + db
+            if (max(dr, max(dg, db)) > 20) changed++
+            i += 3
+        }
+        val meanDiff = sumDiff.toFloat() / a.size
+        val changedPct = changed * 100f / pixels
+        return meanDiff <= 0.65f && changedPct <= 0.65f
+    }
+
+    private fun detectPlayerOrange(
+        bmp: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float,
+        bracketCells: List<Pair<Int, Int>>
+    ): Boolean {
+        var orangeSum = 0f
+        var whiteSum = 0f
+        for ((r, c) in bracketCells) {
+            val patch = samplePatch8x8(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
+            orangeSum += max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
+            whiteSum += max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
+        }
+        return orangeSum >= whiteSum
+    }
+
+    private fun buildBoardKey(orange: Boolean, board: Array<IntArray>): String {
+        val sb = StringBuilder(40)
+        sb.append(if (orange) 'O' else 'W')
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                sb.append(
+                    when (board[r][c]) {
+                        MakhosEngine.P_MAN -> 'p'
+                        MakhosEngine.P_KING -> 'P'
+                        MakhosEngine.O_MAN -> 'o'
+                        MakhosEngine.O_KING -> 'O'
+                        else -> '.'
+                    }
+                )
+            }
+        }
+        return sb.toString()
     }
 
     // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
@@ -575,7 +834,6 @@ class MakhosOverlayService : AccessibilityService() {
         }
 
         if (total == 0) return MakhosEngine.EMPTY
-        // Filters out empty squares, faded ghost caps (~44%), and faint rings (~6%)
         if (bgDiff * 100f / total < 55f) return MakhosEngine.EMPTY
 
         val whitePct = whiteCnt * 100f / total
@@ -584,7 +842,7 @@ class MakhosOverlayService : AccessibilityService() {
         val stdR = sqrt(max(0.0, sumRSq / total - meanR * meanR))
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
 
-        // 2) 8x8 RGB Template Matching (immune to green brackets, board themes, and all 20+ skins)
+        // 2) 8x8 RGB Template Matching
         val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH)
         val sOM = nccRgb(patch, T_OM)
         val sOK = nccRgb(patch, T_OK)
@@ -616,14 +874,11 @@ class MakhosOverlayService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        try { scanButton?.let { wm.removeView(it) } } catch (_: Exception) { }
-        try { colorButton?.let { wm.removeView(it) } } catch (_: Exception) { }
-        try { fromPill?.let { wm.removeView(it) } } catch (_: Exception) { }
-        try { toPill?.let { wm.removeView(it) } } catch (_: Exception) { }
-        scanButton = null
-        colorButton = null
-        fromPill = null
-        toPill = null
+        stopAutoMode()
+        try { toggleButton?.let { wm.removeView(it) } } catch (_: Exception) { }
+        toggleButton = null
+        try { tts?.shutdown() } catch (_: Exception) { }
+        tts = null
         FreedUciEngine.shutdown()
         worker.shutdownNow()
     }
