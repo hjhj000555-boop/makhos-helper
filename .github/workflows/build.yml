@@ -23,6 +23,56 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Install Android NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "ndk;26.3.11579264"
+
+      - name: Clone Freed and build arm64-v8a binary
+        run: |
+          git clone --depth 1 https://github.com/1112eee2/Freed.git /tmp/Freed
+          NDK="$ANDROID_HOME/ndk/26.3.11579264"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          cd /tmp/Freed
+          mkdir -p /tmp/freed_objs
+          COMMON="-O3 -march=armv8-a -std=c17 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -Inative \
+            -DMAKHOS_SHARED_TT=1 -DMAKHOS_LOCKLESS_TT=1 -DMAKHOS_TT_CLUSTER16=1 \
+            -DMAKHOS_NATIVE_LAZY_SMP=1 -DMAKHOS_NATIVE_LAZY_SMP_SKIP_DEPTH=1 \
+            -DMAKHOS_PERSISTENT_SMP_POOL=1 \
+            -DMAKHOS_STRICT_SEARCH_POSITION_KEY=1 \
+            -DMAKHOS_SEARCH_TB_DRAW=1 -DMAKHOS_SEARCH_TB_WDL=1 \
+            -DMAKHOS_SEARCH_TB_CLOCKLESS=1 -DMAKHOS_NULL_EVAL_GUARD=1 \
+            -DMAKHOS_LMR_LOG=1 -DMAKHOS_HISTORY_GRAVITY=1 \
+            -DMAKHOS_HISTORY_MALUS=1 -DMAKHOS_SINGULAR=1 \
+            -DMAKHOS_NULL_VERIFY=1 -DMAKHOS_TT_CLOCKLESS_KEY=1 \
+            -DMAKHOS_TUNABLE=1 -DMAKHOS_SMART_TIME=1 -DMAKHOS_SMART_TIME_V2=1 \
+            -DMAKHOS_SMP_FRONTIER_VOTE=1 -DMAKHOS_NMP_TAINT_VERIFY=1 \
+            -DMAKHOS_NMP_TAINT_SMP_ONLY=1 -DMAKHOS_QSEARCH_CAPTURE_ONLY=1 \
+            -DMAKHOS_FAST_QUIET_MOBILITY=1 \
+            -DMAKHOS_QSEARCH_FAST_MAN_CAPTURE_GEOMETRY=1 \
+            -DMAKHOS_QSEARCH_FAST_KING_CAPTURE_GEOMETRY=1 \
+            -DMAKHOS_QSEARCH_FAST_CAPTURE_EXISTS=1 \
+            -DMAKHOS_QSEARCH_FAST_CAPTURE_EXISTS_MAN_GEOMETRY=1 \
+            -DMAKHOS_FAST_SEARCH_MOVEGEN=1 -DMAKHOS_TT_PREFETCH=1 \
+            -DMAKHOS_SPEEDPACK_V3=1 -DMAKHOS_SPEEDPACK_V3B=1 \
+            -DMAKHOS_NNUE_SEARCH_CANDIDATE=0"
+          $CC $COMMON -fPIE -DMAKHOS_ISA_TIER=10 -DMAKHOS_NNUE_ALLOW_NON_AVX2=1 -DMAKHOS_USE_PEXT=0 \
+            -DFREED_TIER_ID=10 -DFREED_TIER_NAME=arm64-neon -DFREED_TIER_ENTRY=freed_tier_ops_arm64_neon \
+            -c native/freed_tier_tu.c -o /tmp/freed_objs/tier_arm64-neon.o
+          HOST="-O3 -march=armv8-a -std=c17 -D_GNU_SOURCE -Inative -fPIE -DFREED_HAS_TIER_ARM64_NEON=1"
+          for f in freed_inflate freed_book freed_uci freed_main; do
+            $CC $HOST -c "native/${f}.c" -o "/tmp/freed_objs/${f}.o"
+          done
+          OUT="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$OUT"
+          $CC -fPIE -pie /tmp/freed_objs/*.o -o "$OUT/libfreed.so" -lm -ldl
+
+      - name: Download Freed opening book into assets
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fL "https://github.com/1112eee2/Freed/releases/download/v2.0.0/Freed-v2.0.0-doe-opening-book.mkbook.gz" \
+            -o app/src/main/assets/freed_book.mkbook.gz || echo "Book download skipped"
+
       - name: Build Debug APK
         run: gradle assembleDebug
 
