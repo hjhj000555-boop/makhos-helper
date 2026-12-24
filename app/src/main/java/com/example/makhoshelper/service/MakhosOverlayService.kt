@@ -57,6 +57,9 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastSpokenKey: String? = null
     private var lastSpokenText: String? = null
     private var lastSpokenAtMs = 0L
+    private var lastCmdFrom: Pair<Int, Int>? = null
+    private var lastCmdTo: Pair<Int, Int>? = null
+    private var waitingOppBoardSig: String? = null
 
     private val pollRunnable = Runnable { pollOnce() }
 
@@ -250,6 +253,9 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenKey = null
         lastSpokenText = null
         lastSpokenAtMs = 0L
+        lastCmdFrom = null
+        lastCmdTo = null
+        waitingOppBoardSig = null
     }
         private fun showToast(msg: String) {
         mainHandler.post {
@@ -352,6 +358,9 @@ class MakhosOverlayService : AccessibilityService() {
             prevWasOurTurn = null
             lastSpokenKey = null
             lastSpokenText = null
+            lastCmdFrom = null
+            lastCmdTo = null
+            waitingOppBoardSig = null
             return
         }
 
@@ -453,8 +462,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return ok(topBg) && ok(botBg)
     }
-
-    private fun handleOurTurn(
+        private fun handleOurTurn(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -472,19 +480,50 @@ class MakhosOverlayService : AccessibilityService() {
         val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
         if (!isValidBoardState(board)) return
 
-        // If OUR piece currently has the gold/yellow bracket [ ], we either just moved or are tapping it — do not speak!
+        val oppSig = buildOppSig(board)
+        // If we are waiting for opponent to respond after user already moved:
+        // stay 100% silent until opponent's pieces actually move!
+        if (waitingOppBoardSig != null) {
+            if (oppSig == waitingOppBoardSig) {
+                return
+            } else {
+                // Opponent has moved! Unlock for our new turn.
+                waitingOppBoardSig = null
+                lastCmdFrom = null
+                lastCmdTo = null
+                lastSpokenKey = null
+                lastSpokenText = null
+            }
+        }
+
+        // Check if user ALREADY executed our last spoken move (source empty & target now has our piece)
+        val cmdFrom = lastCmdFrom
+        val cmdTo = lastCmdTo
+        if (cmdFrom != null && cmdTo != null) {
+            val srcPiece = board[cmdFrom.first][cmdFrom.second]
+            val dstPiece = board[cmdTo.first][cmdTo.second]
+            if (srcPiece == MakhosEngine.EMPTY && (dstPiece == MakhosEngine.P_MAN || dstPiece == MakhosEngine.P_KING)) {
+                waitingOppBoardSig = oppSig
+                lastSpokenKey = null
+                lastSpokenText = null
+                return
+            }
+        }
+
+        // If OUR piece currently has the gold/yellow bracket [ ], we just moved it — lock & do not speak!
         for ((gr, gc) in goldCells) {
             val p = board[gr][gc]
             if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
+                waitingOppBoardSig = oppSig
                 return
             }
         }
 
         val boardKey = buildBoardKey(orange, board)
 
-        // Repeat the move every 4.5 seconds if user hasn't moved yet (smooth with background music)
+        // Repeat the move every 5.0 seconds if user hasn't moved yet
         if (boardKey == lastSpokenKey && lastSpokenText != null) {
-            if (now - lastSpokenAtMs >= 4500L) {
+            if (now - lastSpokenAtMs >= 5000L) {
                 lastSpokenAtMs = now
                 speak(lastSpokenText!!)
             }
@@ -506,22 +545,25 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenKey = boardKey
         lastSpokenText = speech
         lastSpokenAtMs = System.currentTimeMillis()
+        lastCmdFrom = move.fromRow to move.fromCol
+        lastCmdTo = move.toRow to move.toCol
         speak(speech)
     }
-        private fun selectMoveByPlayMode(board: Array<IntArray>): MakhosEngine.Move? {
+
+    private fun selectMoveByPlayMode(board: Array<IntArray>): MakhosEngine.Move? {
         val pieceCount = countPieces(board)
         if (currentPlayMode == MainActivity.MODE_FAST_WIN) {
-            val timeMs = if (pieceCount <= 6) 1200L else 1600L
+            val timeMs = if (pieceCount <= 6) 1400L else 2200L
             return FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
                 ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
         }
 
-        // 1) Get Freed V2's #1 best move & exact winning evaluation (also warms 128 MB Hash)
-        val baseTimeMs = if (pieceCount <= 6) 1050L else 1450L
+        // 1) Deep Freed V2 search first (populates 128 MB Hash for fast, deep candidate verification)
+        val baseTimeMs = if (pieceCount <= 6) 1200L else 1700L
         val freedBest = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = baseTimeMs)
             ?: return MakhosEngine.findBestMove(board, isPlayerTurn = true)
 
-        // Keep opening book moves intact (16 pieces) and keep immediate multi-captures
+        // Keep opening book moves intact (16 pieces) and keep immediate 2+ multi-captures
         if (pieceCount >= 16 || freedBest.captures.size >= 2) {
             return freedBest
         }
@@ -533,15 +575,16 @@ class MakhosOverlayService : AccessibilityService() {
         val candidates = allMoves
             .filter { !(it.fromRow == freedBest.fromRow && it.fromCol == freedBest.fromCol && it.toRow == freedBest.toRow && it.toCol == freedBest.toCol) }
             .map { it to scoreStyleMove(board, it, currentPlayMode) }
-            .filter { it.second >= freedStyle + 60 }
+            .filter { it.second >= freedStyle + 80 }
             .sortedByDescending { it.second }
-            .take(2)
+            .take(4)
 
         if (candidates.isEmpty()) return freedBest
 
-        // 2) Verify top stylish candidates with Freed V2 so 100% win strength is NEVER compromised
-        val allowedMargin = if (currentPlayMode == MainActivity.MODE_COMBO_TRAP) 25 else 15
+        // 2) Verify top anti-trade / multi-capture-trap candidates with Freed V2 (never blunder!)
+        val isCombo = (currentPlayMode == MainActivity.MODE_COMBO_TRAP)
         val freedScore = freedBest.score
+        val allowedMargin = if (isCombo) 60 else 25
         var bestPick = freedBest
         var bestStyle = freedStyle
 
@@ -552,14 +595,15 @@ class MakhosOverlayService : AccessibilityService() {
             val ourVerifiedScore = if (oppMoves.isEmpty()) {
                 99999
             } else {
-                val oppReply = FreedUciEngine.findBestMove(afterUs, isPlayerTurn = false, moveTimeMs = 300L)
+                val oppReply = FreedUciEngine.findBestMove(afterUs, isPlayerTurn = false, moveTimeMs = 450L)
                     ?: continue
                 -oppReply.score
             }
 
-            val keepsWin = ourVerifiedScore >= freedScore - allowedMargin &&
-                (freedScore < 0 || ourVerifiedScore >= 0) &&
-                (freedScore < 400 || ourVerifiedScore >= 350)
+            // Hard safety gate: NEVER pick a losing move and NEVER throw away a decisive win
+            val keepsWin = ourVerifiedScore >= -15 &&
+                ourVerifiedScore >= freedScore - allowedMargin &&
+                (freedScore < 300 || ourVerifiedScore >= 200)
 
             if (keepsWin && candStyle > bestStyle) {
                 bestPick = cand
@@ -579,45 +623,61 @@ class MakhosOverlayService : AccessibilityService() {
         val maxOppCap = oppReplies.maxOf { it.captures.size }
         val oppMustCapture = oppReplies.all { it.captures.isNotEmpty() }
 
-        // Reward immediate multi-captures
+        // Reward immediate multi-captures (especially when opponent cannot capture back!)
         if (move.captures.size >= 2) {
-            score += move.captures.size * 320
+            score += move.captures.size * 450
+            if (maxOppCap == 0) score += 350
         }
 
-        // Preserve pieces: strongly prefer lines where opponent cannot immediately recapture (no 1-for-1 trade)
-        if (maxOppCap == 0) {
-            score += if (isComboMode) 220 else 160
-        } else if (move.captures.size > 0 && maxOppCap == move.captures.size) {
-            score -= if (isComboMode) 150 else 90
-        }
-
-        // Multi-capture trap detection (check if our move sets up a 2+ capture combo next turn)
+        // Look ahead 2 plies to detect BOTH:
+        // (a) Forced bait-and-sweep multi-capture trap where opponent can't recapture after our sweep
+        // (b) Boring 1-for-1 trade initiation (even from a quiet move!)
         var minNextCap = 99
         var maxNextCap = 0
-        for (opp in oppReplies.take(4)) {
+        var cleanSweepTrap = oppMustCapture
+        for (opp in oppReplies.take(5)) {
             val afterOpp = applyMove(afterUs, opp, forPlayer = false)
             val ourNext = generateAllMoves(afterOpp, forPlayer = true)
-            val bestCap = ourNext.maxOfOrNull { it.captures.size } ?: 0
+            val bestOurMove = ourNext.maxByOrNull { it.captures.size }
+            val bestCap = bestOurMove?.captures?.size ?: 0
             if (bestCap < minNextCap) minNextCap = bestCap
             if (bestCap > maxNextCap) maxNextCap = bestCap
+
+            if (bestOurMove != null && bestCap >= 2) {
+                val afterSweep = applyMove(afterOpp, bestOurMove, forPlayer = true)
+                val oppAfterSweep = generateAllMoves(afterSweep, forPlayer = false)
+                val oppCounter = oppAfterSweep.maxOfOrNull { it.captures.size } ?: 0
+                if (oppCounter > 0) cleanSweepTrap = false
+            } else {
+                cleanSweepTrap = false
+            }
         }
         if (minNextCap == 99) minNextCap = 0
 
         if (oppMustCapture && minNextCap >= 2) {
-            // Forced bait-and-combo trap (opponent must take 1, then we multi-capture 2+!)
-            score += if (isComboMode) 650 else 300
-        } else if (isComboMode && maxNextCap >= 2 && maxOppCap == 0) {
-            // Threatens multi-capture next turn without losing a piece
-            score += 180
+            // Forced trap: opponent must take 1, then we sweep 2+ in a row!
+            score += if (cleanSweepTrap) 1200 else 750
+        } else if (maxOppCap == 0) {
+            // Clean non-trading move: preserves ALL our pieces!
+            score += if (isComboMode) 320 else 200
+            if (isComboMode && maxNextCap >= 2) {
+                // Builds a multi-capture threat next turn without giving up a piece
+                score += 240
+            }
+        } else if (oppMustCapture && maxOppCap == 1 && maxNextCap <= 1) {
+            // Initiates a boring 1-for-1 trade -> heavily penalize in Combo Trap mode!
+            score -= if (isComboMode) 450 else 180
+        } else if (move.captures.size == 1 && maxOppCap >= 1) {
+            score -= if (isComboMode) 350 else 140
         }
 
-        // Safe promotion to King
+        // Safe promotion to King without being recaptured
         val movedPiece = board[move.fromRow][move.fromCol]
         if (movedPiece == MakhosEngine.P_MAN && move.toRow == 0 && maxOppCap == 0) {
-            score += 180
+            score += 240
         }
 
-        // Solid connected formation & back-row defense (keeps pieces alive)
+        // Solid diagonal formation & back-row defense (keeps pieces alive for big sweeps)
         val drs = intArrayOf(1, 1)
         val dcs = intArrayOf(-1, 1)
         for (i in 0..1) {
@@ -626,12 +686,12 @@ class MakhosOverlayService : AccessibilityService() {
             if (sr in 0..7 && sc in 0..7) {
                 val sp = afterUs[sr][sc]
                 if (sp == MakhosEngine.P_MAN || sp == MakhosEngine.P_KING) {
-                    score += 22
+                    score += 35
                 }
             }
         }
         if (move.fromRow != 7 && afterUs[7].any { it == MakhosEngine.P_MAN }) {
-            score += 20
+            score += 30
         }
         return score
     }
@@ -651,8 +711,7 @@ class MakhosOverlayService : AccessibilityService() {
         next[move.toRow][move.toCol] = finalPiece
         return next
     }
-
-    private fun generateAllMoves(board: Array<IntArray>, forPlayer: Boolean): List<MakhosEngine.Move> {
+        private fun generateAllMoves(board: Array<IntArray>, forPlayer: Boolean): List<MakhosEngine.Move> {
         val captures = ArrayList<MakhosEngine.Move>()
         val myMan = if (forPlayer) MakhosEngine.P_MAN else MakhosEngine.O_MAN
         val myKing = if (forPlayer) MakhosEngine.P_KING else MakhosEngine.O_KING
@@ -750,7 +809,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return quiets
     }
-        private fun isValidBoardState(board: Array<IntArray>): Boolean {
+
+    private fun isValidBoardState(board: Array<IntArray>): Boolean {
         var playerCount = 0
         var oppCount = 0
         for (r in 0..7) {
@@ -898,8 +958,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return board
     }
-
-    private fun findGreenBracketCells(
+        private fun findGreenBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -940,8 +999,8 @@ class MakhosOverlayService : AccessibilityService() {
         cellH: Float
     ): List<Pair<Int, Int>> {
         val result = ArrayList<Pair<Int, Int>>()
-        val dxs = floatArrayOf(0.06f, 0.10f, 0.90f, 0.94f)
-        val dys = floatArrayOf(0.06f, 0.10f, 0.14f, 0.86f, 0.90f, 0.94f)
+        val dxs = floatArrayOf(0.03f, 0.05f, 0.07f, 0.09f, 0.91f, 0.93f, 0.95f, 0.97f)
+        val dys = floatArrayOf(0.03f, 0.05f, 0.07f, 0.09f, 0.91f, 0.93f, 0.95f, 0.97f)
         for (r in 0..7) {
             for (c in 0..7) {
                 if ((r + c) % 2 != 1) continue
@@ -956,7 +1015,7 @@ class MakhosOverlayService : AccessibilityService() {
                         val rr = Color.red(p)
                         val gg = Color.green(p)
                         val bb = Color.blue(p)
-                        if (rr > 180 && gg > 135 && bb < 70 && (rr - bb) > 125 && (gg - bb) > 85) {
+                        if (rr > 175 && gg > 130 && bb < 95 && (rr - bb) > 105 && (gg - bb) > 65) {
                             goldCnt++
                         }
                     }
@@ -989,7 +1048,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return out
     }
-        private fun hasHeavyCenterOverlay(a: IntArray, b: IntArray): Boolean {
+
+    private fun hasHeavyCenterOverlay(a: IntArray, b: IntArray): Boolean {
         if (a.size != b.size) return false
         val size = 48
         val totalPixels = size * size
@@ -1125,6 +1185,23 @@ class MakhosOverlayService : AccessibilityService() {
         return sb.toString()
     }
 
+    private fun buildOppSig(board: Array<IntArray>): String {
+        val sb = StringBuilder(32)
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                sb.append(
+                    when (board[r][c]) {
+                        MakhosEngine.O_MAN -> 'o'
+                        MakhosEngine.O_KING -> 'O'
+                        else -> '.'
+                    }
+                )
+            }
+        }
+        return sb.toString()
+    }
+
     // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
     private val T_OM = intArrayOf(
         0x9C5D3D, 0x9E6040, 0xA4643F, 0xAD673A, 0xAF683A, 0xA86F44, 0xA16F48, 0xA2724C,
@@ -1169,8 +1246,7 @@ class MakhosOverlayService : AccessibilityService() {
         0x814D33, 0x503424, 0x443A30, 0x76746C, 0x999790, 0xA29E98, 0x90867C, 0x725745,
         0x985A3B, 0x844F34, 0x5F3B27, 0x533A2A, 0x624C3D, 0x684E3E, 0x6E4A34, 0x885237
     )
-
-    private fun samplePatch8x8(
+        private fun samplePatch8x8(
         bmp: Bitmap,
         cellX: Float,
         cellY: Float,
@@ -1217,7 +1293,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return out
     }
-        private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
+
+    private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
         var meanP = 0f
         var meanT = 0f
         for (i in 0 until 64) {
