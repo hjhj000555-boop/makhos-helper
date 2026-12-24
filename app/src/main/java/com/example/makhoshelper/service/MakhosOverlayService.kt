@@ -4,19 +4,13 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.PixelFormat
 import android.media.AudioAttributes
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.view.Display
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.widget.TextView
 import android.widget.Toast
 import com.example.makhoshelper.engine.FreedUciEngine
 import com.example.makhoshelper.engine.MakhosEngine
@@ -29,17 +23,14 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 class MakhosOverlayService : AccessibilityService() {
-    private lateinit var wm: WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { command -> mainHandler.post(command) }
     private val worker = Executors.newSingleThreadExecutor()
 
-    private var toggleButton: TextView? = null
-    private var toggleParams: WindowManager.LayoutParams? = null
-
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
     @Volatile private var ttsThai = true
+    @Volatile private var announcedStart = false
 
     @Volatile private var autoRunning = false
     private var pollInFlight = false
@@ -59,11 +50,9 @@ class MakhosOverlayService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
         FreedUciEngine.init(this)
         initTts()
-        createOverlays()
-        showToast("พร้อมทำงาน · กดปุ่ม เริ่ม เพื่อเปิดโหมดเสียง")
+        startAutoMode()
     }
 
     private fun initTts() {
@@ -85,6 +74,10 @@ class MakhosOverlayService : AccessibilityService() {
                         .build()
                 )
                 ttsReady = true
+                if (autoRunning && !announcedStart) {
+                    announcedStart = true
+                    speak(if (ttsThai) "เริ่มแล้ว" else "Started")
+                }
             }
         }
     }
@@ -98,15 +91,6 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    private fun createOverlays() {
-        toggleParams = floatingParams(dp(18), dp(112))
-        toggleButton = makeFloatingButton("เริ่ม", toggleParams!!) {
-            if (autoRunning) stopAutoMode() else startAutoMode()
-        }
-        wm.addView(toggleButton, toggleParams)
-        updateToggleButton()
-    }
-
     private fun startAutoMode() {
         if (Build.VERSION.SDK_INT < 30) {
             showToast("ต้องใช้ Android 11+")
@@ -117,11 +101,14 @@ class MakhosOverlayService : AccessibilityService() {
             return
         }
         autoRunning = true
+        announcedStart = false
         resetAllState()
-        updateToggleButton()
         worker.execute { FreedUciEngine.warmup() }
-        speak(if (ttsThai) "เริ่มแล้ว" else "Started")
-        scheduleNextPoll(150L)
+        if (ttsReady) {
+            announcedStart = true
+            speak(if (ttsThai) "เริ่มแล้ว" else "Started")
+        }
+        scheduleNextPoll(250L)
     }
 
     private fun stopAutoMode() {
@@ -129,7 +116,6 @@ class MakhosOverlayService : AccessibilityService() {
         mainHandler.removeCallbacks(pollRunnable)
         try { tts?.stop() } catch (_: Exception) { }
         resetAllState()
-        updateToggleButton()
     }
 
     private fun resetAllState() {
@@ -141,89 +127,6 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenKey = null
         lastSpokenText = null
         lastSpokenAtMs = 0L
-    }
-
-    private fun updateToggleButton() {
-        val b = toggleButton ?: return
-        if (autoRunning) {
-            b.text = "หยุด"
-            b.setBackgroundColor(Color.argb(235, 27, 94, 32))
-        } else {
-            b.text = "เริ่ม"
-            b.setBackgroundColor(Color.argb(235, 35, 35, 35))
-        }
-    }
-
-    private fun floatingParams(x0: Int, y0: Int) = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.WRAP_CONTENT,
-        WindowManager.LayoutParams.WRAP_CONTENT,
-        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-        PixelFormat.TRANSLUCENT
-    ).apply {
-        gravity = Gravity.TOP or Gravity.START
-        x = x0
-        y = y0
-    }
-
-    private fun makeFloatingButton(
-        label: String,
-        params: WindowManager.LayoutParams,
-        click: () -> Unit
-    ): TextView {
-        val v = TextView(this).apply {
-            text = label
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setPadding(dp(14), dp(9), dp(14), dp(9))
-            setBackgroundColor(Color.argb(235, 35, 35, 35))
-            elevation = dp(8).toFloat()
-            setOnClickListener { click() }
-        }
-        installDrag(v, params)
-        return v
-    }
-
-    private fun installDrag(view: View, params: WindowManager.LayoutParams) {
-        var downX = 0f
-        var downY = 0f
-        var startX = 0
-        var startY = 0
-        var dragged = false
-        view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.rawX
-                    downY = event.rawY
-                    startX = params.x
-                    startY = params.y
-                    dragged = false
-                    v.isPressed = true
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downX
-                    val dy = event.rawY - downY
-                    if (!dragged && sqrt(dx * dx + dy * dy) >= 12f) dragged = true
-                    if (dragged) {
-                        params.x = startX + dx.toInt()
-                        params.y = startY + dy.toInt()
-                        try { wm.updateViewLayout(v, params) } catch (_: Exception) { }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    v.isPressed = false
-                    if (!dragged) v.performClick()
-                    true
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    v.isPressed = false
-                    true
-                }
-                else -> true
-            }
-        }
     }
 
     private fun showToast(msg: String) {
@@ -246,8 +149,6 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
     private fun scheduleNextPoll(minDelayMs: Long = 100L) {
         if (!autoRunning) return
         mainHandler.removeCallbacks(pollRunnable)
@@ -255,7 +156,8 @@ class MakhosOverlayService : AccessibilityService() {
         val waitMs = max(minDelayMs, 1050L - elapsed)
         mainHandler.postDelayed(pollRunnable, waitMs)
     }
-        private fun pollOnce() {
+
+    private fun pollOnce() {
         if (!autoRunning || pollInFlight) return
         pollInFlight = true
         lastShotAtMs = System.currentTimeMillis()
@@ -318,10 +220,24 @@ class MakhosOverlayService : AccessibilityService() {
         val cellW = boardW / 8f
         val cellH = boardH / 8f
 
+        // 0) Guard: stay silent outside GameIndy (check brown wood checkerboard background)
+        val topBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 0..3)
+        val botBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 4..7)
+        if (!isWoodBoard(topBg, botBg)) {
+            prevThumb = null
+            prevBotClockThumb = null
+            prevTopClockThumb = null
+            prevWasOurTurn = null
+            lastSpokenKey = null
+            lastSpokenText = null
+            return
+        }
+
         // 1) Detect our turn:
         //    - Online mode: bright green corner brackets [ ] appear around our movable pieces
         //    - Bot mode (portrait, no green brackets): bottom player clock ticks while top clock freezes
         val bracketCells = findGreenBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
+        val goldCells = findGoldBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
         val curBotClock = if (!landscape) sampleRectThumb(bitmap, w * 0.48f, h * 0.94f, w * 0.24f, h * 0.05f) else null
         val curTopClock = if (!landscape) sampleRectThumb(bitmap, w * 0.48f, h * 0.06f, w * 0.24f, h * 0.05f) else null
         val botClockTicked = curBotClock != null && prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
@@ -350,11 +266,20 @@ class MakhosOverlayService : AccessibilityService() {
 
         val now = System.currentTimeMillis()
         if (isOurTurn) {
-            handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells, now)
+            handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now)
         } else {
             lastSpokenKey = null
             lastSpokenText = null
         }
+    }
+        private fun isWoodBoard(topBg: FloatArray, botBg: FloatArray): Boolean {
+        fun ok(bg: FloatArray): Boolean {
+            val r = bg[0]
+            val g = bg[1]
+            val b = bg[2]
+            return r in 105f..215f && g in 60f..150f && b in 30f..110f && (r - g) > 25f && (g - b) > 15f
+        }
+        return ok(topBg) && ok(botBg)
     }
 
     private fun handleOurTurn(
@@ -363,17 +288,26 @@ class MakhosOverlayService : AccessibilityService() {
         boardTop: Float,
         cellW: Float,
         cellH: Float,
+        topBg: FloatArray,
+        botBg: FloatArray,
         bracketCells: List<Pair<Int, Int>>,
+        goldCells: List<Pair<Int, Int>>,
         now: Long
     ) {
-        val orange = if (bracketCells.isNotEmpty()) {
-            detectPlayerOrange(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
-        } else {
-            lastKnownOrange ?: detectPlayerOrangeFromBoard(bitmap, boardLeft, boardTop, cellW, cellH)
-        }
+        val orange = detectPlayerOrangeSafe(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
         lastKnownOrange = orange
 
-        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, orange)
+        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
+        if (!isValidBoardState(board)) return
+
+        // If OUR piece currently has the gold/yellow bracket [ ], we either just moved or are tapping it — do not speak!
+        for ((gr, gc) in goldCells) {
+            val p = board[gr][gc]
+            if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
+                return
+            }
+        }
+
         val boardKey = buildBoardKey(orange, board)
 
         // Repeat the move every 2.8 seconds if user hasn't moved yet
@@ -406,6 +340,21 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenText = speech
         lastSpokenAtMs = System.currentTimeMillis()
         speak(speech)
+    }
+
+    private fun isValidBoardState(board: Array<IntArray>): Boolean {
+        var playerCount = 0
+        var oppCount = 0
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                when (board[r][c]) {
+                    MakhosEngine.P_MAN, MakhosEngine.P_KING -> playerCount++
+                    MakhosEngine.O_MAN, MakhosEngine.O_KING -> oppCount++
+                }
+            }
+        }
+        return playerCount in 1..8 && oppCount in 1..8
     }
 
     private fun countPieces(board: Array<IntArray>): Int {
@@ -518,16 +467,17 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return if (quiets.size == 1) quiets[0] else null
     }
-        private fun readBoard(
+
+    private fun readBoard(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
         cellW: Float,
         cellH: Float,
+        topBg: FloatArray,
+        botBg: FloatArray,
         orange: Boolean
     ): Array<IntArray> {
-        val topBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 0..3)
-        val botBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 4..7)
         val board = Array(8) { IntArray(8) { MakhosEngine.EMPTY } }
         for (r in 0..7) {
             val bg = if (r <= 3) topBg else botBg
@@ -569,6 +519,40 @@ class MakhosOverlayService : AccessibilityService() {
                     }
                 }
                 if (gCnt >= 3) result.add(r to c)
+            }
+        }
+        return result
+    }
+        private fun findGoldBracketCells(
+        bmp: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float
+    ): List<Pair<Int, Int>> {
+        val result = ArrayList<Pair<Int, Int>>()
+        val dxs = floatArrayOf(0.06f, 0.10f, 0.90f, 0.94f)
+        val dys = floatArrayOf(0.06f, 0.10f, 0.14f, 0.86f, 0.90f, 0.94f)
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                val cx = boardLeft + c * cellW
+                val cy = boardTop + r * cellH
+                var goldCnt = 0
+                for (dx in dxs) {
+                    val x = (cx + cellW * dx).toInt().coerceIn(0, bmp.width - 1)
+                    for (dy in dys) {
+                        val y = (cy + cellH * dy).toInt().coerceIn(0, bmp.height - 1)
+                        val p = bmp.getPixel(x, y)
+                        val rr = Color.red(p)
+                        val gg = Color.green(p)
+                        val bb = Color.blue(p)
+                        if (rr > 180 && gg > 135 && bb < 70 && (rr - bb) > 125 && (gg - bb) > 85) {
+                            goldCnt++
+                        }
+                    }
+                }
+                if (goldCnt >= 3) result.add(r to c)
             }
         }
         return result
@@ -624,7 +608,7 @@ class MakhosOverlayService : AccessibilityService() {
         return centerPct > 8.0f || fullPct > 14.0f
     }
 
-    private fun detectPlayerOrange(
+    private fun detectPlayerOrangeSafe(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -634,12 +618,21 @@ class MakhosOverlayService : AccessibilityService() {
     ): Boolean {
         var orangeSum = 0f
         var whiteSum = 0f
+        var validVotes = 0
         for ((r, c) in bracketCells) {
             val patch = samplePatch8x8(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
-            orangeSum += max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
-            whiteSum += max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
+            val o = max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
+            val w = max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
+            if (max(o, w) >= 0.55f) {
+                orangeSum += o
+                whiteSum += w
+                validVotes++
+            }
         }
-        return orangeSum >= whiteSum
+        if (validVotes > 0 && abs(orangeSum - whiteSum) >= 0.08f * validVotes) {
+            return orangeSum >= whiteSum
+        }
+        return lastKnownOrange ?: detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
     }
 
     private fun detectPlayerOrangeFromBoard(
@@ -657,7 +650,7 @@ class MakhosOverlayService : AccessibilityService() {
                 val patch = samplePatch8x8(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
                 val o = max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
                 val w = max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
-                if (max(o, w) >= 0.45f) {
+                if (max(o, w) >= 0.55f) {
                     if (o >= w) botOrange += o else botWhite += w
                 }
             }
@@ -1023,8 +1016,6 @@ class MakhosOverlayService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         stopAutoMode()
-        try { toggleButton?.let { wm.removeView(it) } } catch (_: Exception) { }
-        toggleButton = null
         try { tts?.shutdown() } catch (_: Exception) { }
         tts = null
         FreedUciEngine.shutdown()
