@@ -1,0 +1,263 @@
+package com.example.makhoshelper.engine
+
+import android.content.Context
+import android.util.Log
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+
+object FreedUciEngine {
+    private const val TAG = "FreedUci"
+
+    @Volatile private var appContext: Context? = null
+    private var process: Process? = null
+    private var writer: BufferedWriter? = null
+    private var reader: BufferedReader? = null
+    private var initialized = false
+    private val options = HashSet<String>()
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    @Synchronized
+    fun shutdown() {
+        try {
+            writer?.write("quit\n")
+            writer?.flush()
+        } catch (_: Exception) {}
+        try {
+            process?.destroy()
+        } catch (_: Exception) {}
+        process = null
+        writer = null
+        reader = null
+        initialized = false
+        options.clear()
+    }
+
+    private fun copyAssetIfPresent(ctx: Context, assetName: String): File? {
+        val out = File(ctx.filesDir, assetName)
+        if (out.exists() && out.length() > 0L) return out
+        return try {
+            ctx.assets.open(assetName).use { input ->
+                out.outputStream().use { output -> input.copyTo(output) }
+            }
+            if (out.length() > 0L) out else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun ensureStarted(): Boolean {
+        if (initialized && process?.isAlive == true) return true
+        shutdown()
+        val ctx = appContext ?: return false
+        val bin = File(ctx.applicationInfo.nativeLibraryDir, "libfreed.so")
+        if (!bin.exists()) {
+            Log.w(TAG, "libfreed.so not found at ${bin.absolutePath}")
+            return false
+        }
+        return try {
+            val bookFile = copyAssetIfPresent(ctx, "freed_book.mkbook.gz")
+            val nnueFile = copyAssetIfPresent(ctx, "freed.nnue")
+            val tb4File = copyAssetIfPresent(ctx, "tb4_np80.compact.bin")
+
+            val pb = ProcessBuilder(bin.absolutePath, "uci")
+            pb.directory(ctx.filesDir)
+            pb.redirectErrorStream(true)
+            val p = pb.start()
+            val w = BufferedWriter(OutputStreamWriter(p.outputStream))
+            val r = BufferedReader(InputStreamReader(p.inputStream))
+
+            process = p
+            writer = w
+            reader = r
+            options.clear()
+
+            send(w, "uci")
+            var gotUciOk = false
+            val t0 = System.currentTimeMillis()
+            while (System.currentTimeMillis() - t0 < 5000L) {
+                val line = r.readLine() ?: break
+                if (line.startsWith("option name ")) {
+                    val rest = line.removePrefix("option name ")
+                    val idx = rest.indexOf(" type ")
+                    val name = if (idx > 0) rest.substring(0, idx).trim() else rest.trim()
+                    options.add(name)
+                } else if (line.trim() == "uciok") {
+                    gotUciOk = true
+                    break
+                }
+            }
+            if (!gotUciOk) {
+                shutdown()
+                return false
+            }
+
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            setOpt(w, "Threads", threads.toString())
+            setOpt(w, "Hash", "64")
+            if (bookFile != null) {
+                setOpt(w, "BookFile", bookFile.absolutePath)
+                setOpt(w, "BookMode", "sharp")
+                setOpt(w, "OwnBook", "true")
+            }
+            if (nnueFile != null) {
+                for (opt in listOf("EvalFile", "NNUEFile", "NnueFile", "UseNNUE")) {
+                    if (options.contains(opt)) {
+                        setOpt(w, opt, if (opt == "UseNNUE") "true" else nnueFile.absolutePath)
+                    }
+                }
+            }
+            if (tb4File != null) {
+                for (opt in listOf("TbPath", "TBPath", "TablebasePath", "SyzygyPath")) {
+                    if (options.contains(opt)) {
+                        setOpt(w, opt, ctx.filesDir.absolutePath)
+                    }
+                }
+            }
+
+            send(w, "isready")
+            var gotReady = false
+            val t1 = System.currentTimeMillis()
+            while (System.currentTimeMillis() - t1 < 6000L) {
+                val line = r.readLine() ?: break
+                if (line.trim() == "readyok") {
+                    gotReady = true
+                    break
+                }
+            }
+            if (!gotReady) {
+                shutdown()
+                return false
+            }
+            initialized = true
+            Log.i(TAG, "Freed V2 UCI ready (threads=$threads, book=${bookFile != null}, nnue=${nnueFile != null})")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start Freed UCI", e)
+            shutdown()
+            false
+        }
+    }
+
+    private fun send(w: BufferedWriter, cmd: String) {
+        w.write(cmd)
+        w.write("\n")
+        w.flush()
+    }
+
+    private fun setOpt(w: BufferedWriter, name: String, value: String) {
+        if (options.isEmpty() || options.contains(name)) {
+            send(w, "setoption name $name value $value")
+        }
+    }
+
+    private fun buildFen(board: Array<IntArray>, isPlayerTurn: Boolean): String {
+        val bm = ArrayList<Int>(8)
+        val bk = ArrayList<Int>(8)
+        val rm = ArrayList<Int>(8)
+        val rk = ArrayList<Int>(8)
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 == 0) continue
+                val sq = r * 4 + c / 2 + 1
+                when (board[r][c]) {
+                    MakhosEngine.P_MAN -> bm.add(sq)
+                    MakhosEngine.P_KING -> bk.add(sq)
+                    MakhosEngine.O_MAN -> rm.add(sq)
+                    MakhosEngine.O_KING -> rk.add(sq)
+                }
+            }
+        }
+        val sb = StringBuilder()
+        sb.append(if (isPlayerTurn) "B" else "R")
+        if (bm.isNotEmpty()) sb.append(":BM").append(bm.joinToString(","))
+        if (bk.isNotEmpty()) sb.append(":BK").append(bk.joinToString(","))
+        if (rm.isNotEmpty()) sb.append(":RM").append(rm.joinToString(","))
+        if (rk.isNotEmpty()) sb.append(":RK").append(rk.joinToString(","))
+        return sb.toString()
+    }
+
+    private fun sqToRC(sq: Int): Pair<Int, Int> {
+        val idx = sq - 1
+        val r = idx / 4
+        val c = (idx % 4) * 2 + if (r % 2 == 0) 1 else 0
+        return r to c
+    }
+
+    @Synchronized
+    fun findBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 4500L): MakhosEngine.Move? {
+        if (!ensureStarted()) return null
+        val w = writer ?: return null
+        val r = reader ?: return null
+        return try {
+            val fen = buildFen(board, isPlayerTurn)
+            send(w, "position fen $fen")
+            send(w, "go movetime $moveTimeMs")
+
+            var bestMoveToken: String? = null
+            var lastScore = 0
+            val deadline = System.currentTimeMillis() + moveTimeMs + 4000L
+            while (System.currentTimeMillis() < deadline) {
+                val line = r.readLine() ?: break
+                val trimmed = line.trim()
+                if (trimmed.startsWith("info ")) {
+                    val cpIdx = trimmed.indexOf(" score cp ")
+                    if (cpIdx >= 0) {
+                        val tok = trimmed.substring(cpIdx + 10).trim().split(' ').firstOrNull()
+                        tok?.toIntOrNull()?.let { lastScore = it }
+                    }
+                } else if (trimmed.startsWith("bestmove ")) {
+                    val tok = trimmed.removePrefix("bestmove ").trim().split(' ').firstOrNull()
+                    if (!tok.isNullOrEmpty() && tok != "(none)" && tok != "none") {
+                        bestMoveToken = tok
+                    }
+                    break
+                }
+            }
+
+            val tok = bestMoveToken ?: return null
+            val isCapture = tok.contains('x') || tok.contains('X')
+            val parts = tok.split('-', 'x', 'X').mapNotNull { it.toIntOrNull() }
+            if (parts.size < 2 || parts.any { it !in 1..32 }) return null
+
+            val path = parts.map { sqToRC(it) }
+            val captures = ArrayList<Pair<Int, Int>>()
+            if (isCapture) {
+                for (i in 0 until path.size - 1) {
+                    val (r1, c1) = path[i]
+                    val (r2, c2) = path[i + 1]
+                    val dr = Integer.signum(r2 - r1)
+                    val dc = Integer.signum(c2 - c1)
+                    var cr = r1 + dr
+                    var cc = c1 + dc
+                    while (cr != r2 && cc != c2) {
+                        if (board[cr][cc] != MakhosEngine.EMPTY) {
+                            captures.add(cr to cc)
+                            break
+                        }
+                        cr += dr
+                        cc += dc
+                    }
+                }
+            }
+            MakhosEngine.Move(
+                fromRow = path.first().first,
+                fromCol = path.first().second,
+                toRow = path.last().first,
+                toCol = path.last().second,
+                captures = captures,
+                score = lastScore,
+                path = path
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Freed UCI search error", e)
+            shutdown()
+            null
+        }
+    }
+}
