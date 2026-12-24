@@ -215,7 +215,10 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    private fun boardNum(r: Int, c: Int): Int = r * 4 + c / 2 + 1
+    private fun boardNum(r: Int, c: Int): Int {
+        val idx = r * 4 + c / 2 + 1
+        return if (playerOrange == false) 33 - idx else idx
+    }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
@@ -496,7 +499,7 @@ class MakhosOverlayService : AccessibilityService() {
         val diagCapPct = if (capCount > 0) ((trCap + blCap) - (tlCap + brCap)) * 100f / capCount else 0f
 
         val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
-        val isDefaultWhite = whitePct >= 15f && tealPct < 2.0f && centerSatAvg < 28.0
+        val isDefaultWhite = whitePct >= 5.0f && tealPct < 2.0f && centerSatAvg < 28.0
 
         // Full-width middle band (x: 0%..100%, y: 28%..72%), ignoring green selection brackets [ ]
         // Detects stacked 2-cap Kings whose lower cap juts out past the left edge of the square
