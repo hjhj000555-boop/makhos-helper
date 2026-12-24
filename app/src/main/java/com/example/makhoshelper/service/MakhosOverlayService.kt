@@ -1085,7 +1085,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-        private fun findGoldBracketCells(
+
+    private fun findGoldBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1119,8 +1120,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-
-    private fun sampleBoardThumb(
+        private fun sampleBoardThumb(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1170,6 +1170,65 @@ class MakhosOverlayService : AccessibilityService() {
         return centerPct > 8.0f || fullPct > 14.0f
     }
 
+    private fun detectCellColorVote(
+        bmp: Bitmap,
+        cellX: Float,
+        cellY: Float,
+        cellW: Float,
+        cellH: Float
+    ): Int {
+        val x0 = (cellX + cellW * 0.14f).toInt().coerceIn(0, bmp.width - 1)
+        val x1 = (cellX + cellW * 0.86f).toInt().coerceIn(x0 + 1, bmp.width)
+        val y0 = (cellY + cellH * 0.14f).toInt().coerceIn(0, bmp.height - 1)
+        val y1 = (cellY + cellH * 0.86f).toInt().coerceIn(y0 + 1, bmp.height)
+        val midX = (x0 + x1) / 2
+        val midY = (y0 + y1) / 2
+        val step = max(1, (x1 - x0) / 18)
+
+        var total = 0
+        var whiteCnt = 0
+        var tealCnt = 0
+        var centerCnt = 0
+        var centerSatSum = 0.0
+
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val p = bmp.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val bl = Color.blue(p)
+                val mx = max(r, max(g, bl))
+                val mn = min(r, min(g, bl))
+                val isSmokeOrSpark = mx < 45 || (r > 210 && g > 190 && bl < 80)
+                if (!isSmokeOrSpark) {
+                    val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
+                    if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
+                    if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
+                    val dx = abs(x - midX) / (max(1, x1 - x0).toFloat() * 0.5f)
+                    val dy = abs(y - midY) / (max(1, y1 - y0).toFloat() * 0.5f)
+                    if (dx < 0.45f && dy < 0.45f) {
+                        centerCnt++
+                        centerSatSum += sat
+                    }
+                    total++
+                }
+                x += step
+            }
+            y += step
+        }
+        if (total == 0) return 0
+        val whitePct = whiteCnt * 100f / total
+        val tealPct = tealCnt * 100f / total
+        val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
+        return when {
+            tealPct >= 3.0f && whitePct < 10.0f -> 1
+            whitePct >= 3.5f && tealPct < 2.0f && centerSatAvg < 28.0 -> -1
+            else -> 0
+        }
+    }
+
     private fun detectPlayerOrangeSafe(
         bmp: Bitmap,
         boardLeft: Float,
@@ -1178,6 +1237,20 @@ class MakhosOverlayService : AccessibilityService() {
         cellH: Float,
         bracketCells: List<Pair<Int, Int>>
     ): Boolean {
+        // 1) Primary: inner-72% color proof on green-bracketed cells (100% immune to green borders!)
+        var orangeVotes = 0
+        var whiteVotes = 0
+        for ((r, c) in bracketCells) {
+            when (detectCellColorVote(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)) {
+                1 -> orangeVotes++
+                -1 -> whiteVotes++
+            }
+        }
+        if (orangeVotes != whiteVotes) {
+            return orangeVotes > whiteVotes
+        }
+
+        // 2) Secondary: NCC template fallback
         var orangeSum = 0f
         var whiteSum = 0f
         var validVotes = 0
@@ -1185,13 +1258,13 @@ class MakhosOverlayService : AccessibilityService() {
             val patch = samplePatch8x8(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
             val o = max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
             val w = max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
-            if (max(o, w) >= 0.55f) {
+            if (max(o, w) >= 0.40f) {
                 orangeSum += o
                 whiteSum += w
                 validVotes++
             }
         }
-        if (validVotes > 0 && abs(orangeSum - whiteSum) >= 0.08f * validVotes) {
+        if (validVotes > 0 && abs(orangeSum - whiteSum) >= 0.05f * validVotes) {
             return orangeSum >= whiteSum
         }
         return lastKnownOrange ?: detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
@@ -1570,8 +1643,7 @@ class MakhosOverlayService : AccessibilityService() {
         val sWK = nccRgb(patch, T_WK)
 
         val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
-        val isDefaultWhite = whitePct >= 5.0f && tealPct < 2.0f && centerSatAvg < 28.0 &&
-            max(sWM, sWK) >= 0.45f
+        val isDefaultWhite = whitePct >= 3.5f && tealPct < 2.0f && centerSatAvg < 28.0
         val isOppWhiteKing = sWK >= 0.65f && sWK > sWM + 0.12f
 
         return if (playerOrange) {
