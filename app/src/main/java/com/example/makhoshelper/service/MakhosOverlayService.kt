@@ -46,14 +46,14 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastShotAtMs = 0L
 
     private var prevThumb: IntArray? = null
+    private var prevBotClockThumb: IntArray? = null
+    private var prevTopClockThumb: IntArray? = null
     private var prevWasOurTurn: Boolean? = null
     private var lastKnownOrange: Boolean? = null
-    private var lastOurTurnAtMs = 0L
 
     private var lastSpokenKey: String? = null
     private var lastSpokenText: String? = null
     private var lastSpokenAtMs = 0L
-    private var plannedOppKey: String? = null
 
     private val pollRunnable = Runnable { pollOnce() }
 
@@ -119,6 +119,7 @@ class MakhosOverlayService : AccessibilityService() {
         autoRunning = true
         resetAllState()
         updateToggleButton()
+        speak(if (ttsThai) "เริ่มแล้ว" else "Started")
         scheduleNextPoll(150L)
     }
 
@@ -132,13 +133,13 @@ class MakhosOverlayService : AccessibilityService() {
 
     private fun resetAllState() {
         prevThumb = null
+        prevBotClockThumb = null
+        prevTopClockThumb = null
         prevWasOurTurn = null
         lastKnownOrange = null
-        lastOurTurnAtMs = 0L
         lastSpokenKey = null
         lastSpokenText = null
         lastSpokenAtMs = 0L
-        plannedOppKey = null
     }
 
     private fun updateToggleButton() {
@@ -316,9 +317,24 @@ class MakhosOverlayService : AccessibilityService() {
         val cellW = boardW / 8f
         val cellH = boardH / 8f
 
-        // 1) Green corner brackets [ ] appear ONLY on our turn around OUR movable pieces
+        // 1) Detect our turn:
+        //    - Online mode: bright green corner brackets [ ] appear around our movable pieces
+        //    - Bot mode (portrait, no green brackets): bottom player clock ticks while top clock freezes
         val bracketCells = findGreenBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
-        val isOurTurn = bracketCells.isNotEmpty()
+        val curBotClock = if (!landscape) sampleRectThumb(bitmap, w * 0.48f, h * 0.94f, w * 0.24f, h * 0.05f) else null
+        val curTopClock = if (!landscape) sampleRectThumb(bitmap, w * 0.48f, h * 0.06f, w * 0.24f, h * 0.05f) else null
+        val botClockTicked = curBotClock != null && prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
+        val topClockTicked = curTopClock != null && prevTopClockThumb != null && isClockChanged(prevTopClockThumb!!, curTopClock)
+        prevBotClockThumb = curBotClock
+        prevTopClockThumb = curTopClock
+
+        val isOurTurn = when {
+            bracketCells.isNotEmpty() -> true
+            !landscape && botClockTicked -> true
+            !landscape && topClockTicked -> false
+            !landscape && prevWasOurTurn == true -> true
+            else -> false
+        }
 
         // 2) Pixel stability filter — waits until explosion smoke & "2 COMBO" vanish completely
         val curThumb = sampleBoardThumb(bitmap, boardLeft, boardTop, boardW, boardH)
@@ -334,7 +350,8 @@ class MakhosOverlayService : AccessibilityService() {
         if (isOurTurn) {
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells, now)
         } else {
-            handleOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, now)
+            lastSpokenKey = null
+            lastSpokenText = null
         }
     }
 
@@ -347,10 +364,12 @@ class MakhosOverlayService : AccessibilityService() {
         bracketCells: List<Pair<Int, Int>>,
         now: Long
     ) {
-        val orange = detectPlayerOrange(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
+        val orange = if (bracketCells.isNotEmpty()) {
+            detectPlayerOrange(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
+        } else {
+            lastKnownOrange ?: detectPlayerOrangeFromBoard(bitmap, boardLeft, boardTop, cellW, cellH)
+        }
         lastKnownOrange = orange
-        lastOurTurnAtMs = now
-        plannedOppKey = null
 
         val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, orange)
         val boardKey = buildBoardKey(orange, board)
@@ -382,62 +401,6 @@ class MakhosOverlayService : AccessibilityService() {
         speak(speech)
     }
 
-    private fun handleOpponentTurn(
-        bitmap: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float,
-        now: Long
-    ) {
-        // Clear our-turn repeat cache so next turn speaks fresh
-        lastSpokenKey = null
-        lastSpokenText = null
-
-        val orange = lastKnownOrange ?: return
-        if (lastOurTurnAtMs == 0L || now - lastOurTurnAtMs > 90_000L) return
-
-        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, orange)
-        var pCnt = 0
-        var oCnt = 0
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val v = board[r][c]
-                if (v > 0) pCnt++ else if (v < 0) oCnt++
-            }
-        }
-        if (pCnt !in 1..8 || oCnt !in 1..8) return
-
-        val oppKey = buildBoardKey(orange, board)
-        if (oppKey == plannedOppKey) return
-        plannedOppKey = oppKey
-
-        // Predict opponent's best reply, then our planned follow-up move
-        val oppMove = FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = 700L)
-            ?: MakhosEngine.findBestMove(board, isPlayerTurn = false)
-            ?: return
-        if (!autoRunning) return
-
-        val afterOpp = applyMoveCopy(board, oppMove, isPlayer = false)
-        val nextMove = FreedUciEngine.findBestMove(afterOpp, isPlayerTurn = true, moveTimeMs = 900L)
-            ?: MakhosEngine.findBestMove(afterOpp, isPlayerTurn = true)
-            ?: return
-        if (!autoRunning) return
-
-        val planMove = formatMoveSpeech(nextMove, orange)
-        val planSpeech = if (ttsThai) {
-            when {
-                nextMove.captures.size >= 2 -> "ข้างหน้า เราจะกิน ${nextMove.captures.size} · $planMove"
-                nextMove.captures.size == 1 -> "แผนข้างหน้า กิน 1 · $planMove"
-                else -> "แผนข้างหน้า $planMove"
-            }
-        } else {
-            if (nextMove.captures.size >= 2) "Next capture ${nextMove.captures.size} $planMove"
-            else "Next plan $planMove"
-        }
-        speak(planSpeech)
-    }
-
     private fun readBoard(
         bitmap: Bitmap,
         boardLeft: Float,
@@ -459,26 +422,6 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
         return board
-    }
-
-    private fun applyMoveCopy(
-        board: Array<IntArray>,
-        move: MakhosEngine.Move,
-        isPlayer: Boolean
-    ): Array<IntArray> {
-        val copy = Array(8) { r -> board[r].copyOf() }
-        var piece = copy[move.fromRow][move.fromCol]
-        copy[move.fromRow][move.fromCol] = MakhosEngine.EMPTY
-        for ((cr, cc) in move.captures) {
-            copy[cr][cc] = MakhosEngine.EMPTY
-        }
-        if (isPlayer && piece == MakhosEngine.P_MAN && move.toRow == 0) {
-            piece = MakhosEngine.P_KING
-        } else if (!isPlayer && piece == MakhosEngine.O_MAN && move.toRow == 7) {
-            piece = MakhosEngine.O_KING
-        }
-        copy[move.toRow][move.toCol] = piece
-        return copy
     }
         private fun findGreenBracketCells(
         bmp: Bitmap,
@@ -573,6 +516,68 @@ class MakhosOverlayService : AccessibilityService() {
         return orangeSum >= whiteSum
     }
 
+    private fun detectPlayerOrangeFromBoard(
+        bmp: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float
+    ): Boolean {
+        var botOrange = 0f
+        var botWhite = 0f
+        for (r in 5..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                val patch = samplePatch8x8(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
+                val o = max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
+                val w = max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
+                if (max(o, w) >= 0.45f) {
+                    if (o >= w) botOrange += o else botWhite += w
+                }
+            }
+        }
+        return botOrange >= botWhite
+    }
+
+    private fun sampleRectThumb(
+        bmp: Bitmap,
+        left: Float,
+        top: Float,
+        rectW: Float,
+        rectH: Float
+    ): IntArray {
+        val cols = 24
+        val rows = 10
+        val out = IntArray(cols * rows * 3)
+        var idx = 0
+        for (gy in 0 until rows) {
+            val y = (top + rectH * (gy + 0.5f) / rows).toInt().coerceIn(0, bmp.height - 1)
+            for (gx in 0 until cols) {
+                val x = (left + rectW * (gx + 0.5f) / cols).toInt().coerceIn(0, bmp.width - 1)
+                val p = bmp.getPixel(x, y)
+                out[idx++] = Color.red(p)
+                out[idx++] = Color.green(p)
+                out[idx++] = Color.blue(p)
+            }
+        }
+        return out
+    }
+
+    private fun isClockChanged(a: IntArray, b: IntArray): Boolean {
+        if (a.size != b.size) return false
+        val pixels = a.size / 3
+        var changed = 0
+        var i = 0
+        while (i < a.size) {
+            val dr = abs(a[i] - b[i])
+            val dg = abs(a[i + 1] - b[i + 1])
+            val db = abs(a[i + 2] - b[i + 2])
+            if (max(dr, max(dg, db)) > 25) changed++
+            i += 3
+        }
+        return changed * 100f / pixels >= 1.2f
+    }
+
     private fun buildBoardKey(orange: Boolean, board: Array<IntArray>): String {
         val sb = StringBuilder(40)
         sb.append(if (orange) 'O' else 'W')
@@ -637,8 +642,7 @@ class MakhosOverlayService : AccessibilityService() {
         0x814D33, 0x503424, 0x443A30, 0x76746C, 0x999790, 0xA29E98, 0x90867C, 0x725745,
         0x985A3B, 0x844F34, 0x5F3B27, 0x533A2A, 0x624C3D, 0x684E3E, 0x6E4A34, 0x885237
     )
-
-    private fun samplePatch8x8(
+        private fun samplePatch8x8(
         bmp: Bitmap,
         cellX: Float,
         cellY: Float,
@@ -685,7 +689,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return out
     }
-        private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
+
+    private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
         var meanP = 0f
         var meanT = 0f
         for (i in 0 until 64) {
