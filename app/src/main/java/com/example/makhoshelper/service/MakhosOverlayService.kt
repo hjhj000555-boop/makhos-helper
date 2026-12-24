@@ -5,7 +5,6 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -18,12 +17,12 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
 import android.widget.Toast
 import com.example.makhoshelper.engine.MakhosEngine
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
-import java.util.concurrent.Executor
-import java.util.concurrent.Executors
 
 class MakhosOverlayService : AccessibilityService() {
     private lateinit var wm: WindowManager
@@ -36,6 +35,11 @@ class MakhosOverlayService : AccessibilityService() {
     private var fromPill: TextView? = null
     private var toPill: TextView? = null
 
+    private var scanParams: WindowManager.LayoutParams? = null
+    private var colorParams: WindowManager.LayoutParams? = null
+    private var fromParams: WindowManager.LayoutParams? = null
+    private var toParams: WindowManager.LayoutParams? = null
+
     private var playerOrange: Boolean? = null
     private var scanning = false
 
@@ -43,36 +47,38 @@ class MakhosOverlayService : AccessibilityService() {
         super.onServiceConnected()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         createOverlays()
+        showToast("พร้อมทำงาน · เลือกสีก่อนสแกน")
     }
 
     private fun createOverlays() {
-        val sp = floatingParams(dp(18), dp(112))
-        scanButton = makeFloatingButton("สแกน", sp) {
-            if (playerOrange == null) toast("เลือกสีก่อน! · แตะปุ่มสี")
+        scanParams = floatingParams(dp(18), dp(112))
+        scanButton = makeFloatingButton("สแกน", scanParams!!) {
+            if (playerOrange == null) showToast("เลือกสีก่อน!")
             else scanBoard()
         }
-        wm.addView(scanButton, sp)
+        wm.addView(scanButton, scanParams)
 
-        val cp = floatingParams(dp(18), dp(162))
-        colorButton = makeFloatingButton("เลือกสีก่อน!", cp) {
+        colorParams = floatingParams(dp(18), dp(166))
+        colorButton = makeFloatingButton("เลือกสีก่อน!", colorParams!!) {
             playerOrange = when (playerOrange) {
                 null -> true
                 true -> false
                 false -> true
             }
             updateColorButton()
+            showToast("ล็อกสี: ${lockedLabel()}")
         }
-        wm.addView(colorButton, cp)
-
-        val fp = floatingParams(dp(18), dp(220))
-        fromPill = makeNumberPill("--", fp, Color.argb(230, 25, 118, 210))
-        wm.addView(fromPill, fp)
-
-        val tp = floatingParams(dp(76), dp(220))
-        toPill = makeNumberPill("--", tp, Color.argb(230, 46, 125, 50))
-        wm.addView(toPill, tp)
-
+        wm.addView(colorButton, colorParams)
         updateColorButton()
+
+        // Two separate, independently draggable stealth black numbers (no background, no border, no shadow)
+        fromParams = floatingParams(dp(18), dp(224))
+        fromPill = makeStealthNumber("--", fromParams!!)
+        wm.addView(fromPill, fromParams)
+
+        toParams = floatingParams(dp(72), dp(224))
+        toPill = makeStealthNumber("--", toParams!!)
+        wm.addView(toPill, toParams)
     }
 
     private fun floatingParams(x0: Int, y0: Int) = WindowManager.LayoutParams(
@@ -105,21 +111,19 @@ class MakhosOverlayService : AccessibilityService() {
         return v
     }
 
-    private fun makeNumberPill(
+    private fun makeStealthNumber(
         initial: String,
-        params: WindowManager.LayoutParams,
-        bgColor: Int
+        params: WindowManager.LayoutParams
     ): TextView {
         val v = TextView(this).apply {
             text = initial
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            setBackgroundColor(bgColor)
-            elevation = dp(8).toFloat()
-            gravity = Gravity.CENTER
-            minWidth = dp(42)
+            textSize = 14f
+            setTextColor(Color.BLACK)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            elevation = 0f
+            stateListAnimator = null
+            setOnClickListener { }
         }
         installDrag(v, params)
         return v
@@ -166,146 +170,127 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
     }
+        private fun updateColorButton() {
+        val b = colorButton ?: return
+        when (playerOrange) {
+            null -> {
+                b.text = "เลือกสีก่อน!"
+                b.setBackgroundColor(Color.argb(235, 198, 40, 40))
+            }
+            true -> {
+                b.text = "เรา:ส้ม"
+                b.setBackgroundColor(Color.argb(235, 230, 100, 10))
+            }
+            false -> {
+                b.text = "เรา:ขาว"
+                b.setBackgroundColor(Color.argb(235, 110, 110, 110))
+            }
+        }
+    }
 
-    private fun boardNum(r: Int, c: Int): Int = r * 4 + c / 2 + 1
+    private fun lockedLabel(): String = when (playerOrange) {
+        true -> "ส้ม"
+        false -> "ขาว"
+        null -> "ยังไม่เลือกสี"
+    }
 
-    private fun setMoveText(fromText: String, toText: String) {
+    private fun setOverlayVisible(visible: Boolean) {
+        val vis = if (visible) View.VISIBLE else View.INVISIBLE
+        scanButton?.visibility = vis
+        colorButton?.visibility = vis
+        fromPill?.visibility = vis
+        toPill?.visibility = vis
+    }
+
+    private fun updateNumbers(fromText: String, toText: String) {
         mainHandler.post {
             fromPill?.text = fromText
             toPill?.text = toText
         }
     }
 
-    private fun toast(msg: String) {
+    private fun showToast(msg: String) {
         mainHandler.post {
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
+    private fun boardNum(r: Int, c: Int): Int = r * 4 + c / 2 + 1
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
     private fun scanBoard() {
         if (playerOrange == null) {
-            toast("เลือกสีก่อน! · ยังไม่สแกน")
+            showToast("เลือกสีก่อน!")
             return
         }
         if (scanning) return
         if (Build.VERSION.SDK_INT < 30) {
-            toast("ต้องใช้ Android 11+ สำหรับ takeScreenshot()")
+            showToast("ต้องใช้ Android 11+")
             return
         }
         if ((serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0) {
-            toast("เปิด canTakeScreenshot ใน accessibility_service_config.xml ก่อน")
+            showToast("เปิด canTakeScreenshot ใน config ก่อน")
             return
         }
+
         scanning = true
         setOverlayVisible(false)
         mainHandler.postDelayed({
-            try {
-                takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
-                    mainExecutor,
-                    object : TakeScreenshotCallback {
-                        override fun onSuccess(screenshot: ScreenshotResult) {
-                            setOverlayVisible(true)
-                            try {
-                                val hardware = Bitmap.wrapHardwareBuffer(
-                                    screenshot.hardwareBuffer,
-                                    screenshot.colorSpace
-                                )
-                                val bitmap = hardware?.copy(Bitmap.Config.ARGB_8888, false)
-                                try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
-                                if (bitmap == null) {
-                                    toast("อ่านภาพหน้าจอไม่สำเร็จ")
-                                    scanning = false
-                                    return
-                                }
-                                worker.execute {
-                                    try {
-                                        analyzeScreenshot(bitmap)
-                                    } catch (e: Exception) {
-                                        toast("ประมวลผลภาพไม่ได้: ${e.javaClass.simpleName}")
-                                    } finally {
-                                        bitmap.recycle()
-                                        mainHandler.post { scanning = false }
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        setOverlayVisible(true)
+                        var hardware: Bitmap? = null
+                        try {
+                            hardware = Bitmap.wrapHardwareBuffer(
+                                screenshot.hardwareBuffer,
+                                screenshot.colorSpace
+                            )
+                            val bitmap = hardware?.copy(Bitmap.Config.ARGB_8888, false)
+                            try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+                            if (bitmap == null) {
+                                showToast("อ่านภาพหน้าจอไม่สำเร็จ")
                                 scanning = false
-                                toast("ประมวลผลภาพไม่ได้: ${e.javaClass.simpleName}")
+                                return
                             }
-                        }
-
-                        override fun onFailure(errorCode: Int) {
+                            worker.execute {
+                                try {
+                                    analyzeScreenshot(bitmap)
+                                } catch (e: Exception) {
+                                    showToast("ประมวลผลไม่ได้: ${e.javaClass.simpleName}")
+                                    updateNumbers("--", "--")
+                                } finally {
+                                    bitmap.recycle()
+                                    mainHandler.post { scanning = false }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
                             setOverlayVisible(true)
                             scanning = false
-                            toast("จับภาพไม่สำเร็จ · error $errorCode")
+                            showToast("ประมวลผลไม่ได้: ${e.javaClass.simpleName}")
                         }
                     }
-                )
-            } catch (e: Exception) {
-                setOverlayVisible(true)
-                scanning = false
-                toast("จับภาพไม่สำเร็จ: ${e.javaClass.simpleName}")
-            }
-        }, 200L)
-    }
-        private fun estimateHalfBg(
-        bitmap: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float,
-        rows: IntRange
-    ): Triple<Int, Int, Int> {
-        data class Cand(val v: Double, val r: Int, val g: Int, val b: Int)
-        val cands = ArrayList<Cand>(16)
-        for (r in rows) for (c in 0..7) {
-            if ((r + c) % 2 != 1) continue
-            val x0 = (boardLeft + c * cellW).toInt().coerceIn(0, bitmap.width - 1)
-            val y0 = (boardTop + r * cellH).toInt().coerceIn(0, bitmap.height - 1)
-            val x1 = (boardLeft + (c + 1) * cellW).toInt().coerceIn(x0 + 1, bitmap.width)
-            val y1 = (boardTop + (r + 1) * cellH).toInt().coerceIn(y0 + 1, bitmap.height)
-            val w = x1 - x0
-            val h = y1 - y0
-            val sx = maxOf(1, w / 12)
-            val sy = maxOf(1, h / 12)
-            var n = 0
-            var sr = 0.0
-            var sg = 0.0
-            var sb = 0.0
-            var sq = 0.0
-            for (y in (y0 + h / 4) until (y1 - h / 4) step sy) {
-                for (x in (x0 + w / 4) until (x1 - w / 4) step sx) {
-                    val px = bitmap.getPixel(x, y)
-                    val rr = Color.red(px)
-                    val gg = Color.green(px)
-                    val bb = Color.blue(px)
-                    sr += rr
-                    sg += gg
-                    sb += bb
-                    sq += rr.toDouble() * rr
-                    n++
+
+                    override fun onFailure(errorCode: Int) {
+                        setOverlayVisible(true)
+                        scanning = false
+                        showToast("จับภาพไม่สำเร็จ: $errorCode")
+                    }
                 }
-            }
-            if (n > 0) {
-                val mr = sr / n
-                cands.add(Cand(sq / n - mr * mr, mr.toInt(), (sg / n).toInt(), (sb / n).toInt()))
-            }
-        }
-        val top = cands.sortedBy { it.v }.take(4)
-        if (top.isEmpty()) return Triple(172, 108, 72)
-        val mid = top.size / 2
-        return Triple(
-            top.map { it.r }.sorted()[mid],
-            top.map { it.g }.sorted()[mid],
-            top.map { it.b }.sorted()[mid]
-        )
+            )
+        }, 200L)
     }
 
     private fun analyzeScreenshot(bitmap: Bitmap) {
+        val orange = playerOrange ?: return
         val w = bitmap.width.toFloat()
         val h = bitmap.height.toFloat()
         val landscape = w > h
+
         val boardLeft = if (landscape) w * 0.561f else 0f
         val boardTop = if (landscape) 0f else h * 0.277f
         val boardW = if (landscape) w * 0.429f else w
@@ -315,217 +300,232 @@ class MakhosOverlayService : AccessibilityService() {
 
         val topBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 0..3)
         val botBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 4..7)
-        val myOrange = playerOrange == true
-        val board = Array(8) { IntArray(8) }
-        var seen = 0
-        for (r in 0..7) for (c in 0..7) {
-            if ((r + c) % 2 != 1) continue
-            val (bgR, bgG, bgB) = if (r < 4) topBg else botBg
-            val x0 = (boardLeft + c * cellW).toInt().coerceIn(0, bitmap.width - 1)
-            val y0 = (boardTop + r * cellH).toInt().coerceIn(0, bitmap.height - 1)
-            val x1 = (boardLeft + (c + 1) * cellW).toInt().coerceIn(x0 + 1, bitmap.width)
-            val y1 = (boardTop + (r + 1) * cellH).toInt().coerceIn(y0 + 1, bitmap.height)
-            val piece = classifyCell(bitmap, x0, y0, x1, y1, bgR, bgG, bgB, myOrange)
-            if (piece != 0) {
-                board[r][c] = piece
-                seen++
+
+        val board = Array(8) { IntArray(8) { MakhosEngine.EMPTY } }
+        for (r in 0..7) {
+            val bg = if (r <= 3) topBg else botBg
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                val cellX = boardLeft + c * cellW
+                val cellY = boardTop + r * cellH
+                board[r][c] = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, orange)
             }
         }
-        if (seen < 1) {
-            setMoveText("--", "--")
-            toast("ไม่พบหมาก")
+
+        val move = MakhosEngine.findBestMove(board, isPlayerTurn = true)
+        if (move == null) {
+            updateNumbers("--", "--")
+            showToast("ไม่มีตาเดินที่ถูกกติกา")
             return
         }
 
-        val move = MakhosEngine.findBestMove(board, true)
-        if (move == null) {
-            setMoveText("--", "--")
-            toast("ไม่มีตาเดินที่ถูกกติกา")
-            return
-        }
-        val route = move.path.ifEmpty {
-            listOf(move.fromRow to move.fromCol, move.toRow to move.toCol)
-        }
-        val fromText = boardNum(route.first().first, route.first().second).toString()
-        val toText = if (route.size <= 2) {
-            boardNum(route.last().first, route.last().second).toString()
+        val fromNum = boardNum(move.fromRow, move.fromCol).toString()
+        val destNums = if (move.path.size > 2) {
+            move.path.drop(1).joinToString(",") { boardNum(it.first, it.second).toString() }
         } else {
-            route.drop(1).joinToString(",") { boardNum(it.first, it.second).toString() }
+            boardNum(move.toRow, move.toCol).toString()
         }
-        setMoveText(fromText, toText)
+        updateNumbers(fromNum, destNums)
+    }
+        private fun estimateHalfBg(
+        bmp: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float,
+        rows: IntRange
+    ): FloatArray {
+        data class PatchStat(val std: Float, val r: Float, val g: Float, val b: Float)
+        val stats = ArrayList<PatchStat>()
+        for (r in rows) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                val x0 = (boardLeft + c * cellW + cellW * 0.25f).toInt().coerceIn(0, bmp.width - 1)
+                val x1 = (boardLeft + c * cellW + cellW * 0.75f).toInt().coerceIn(x0 + 1, bmp.width)
+                val y0 = (boardTop + r * cellH + cellH * 0.25f).toInt().coerceIn(0, bmp.height - 1)
+                val y1 = (boardTop + r * cellH + cellH * 0.75f).toInt().coerceIn(y0 + 1, bmp.height)
+
+                var sumR = 0.0
+                var sumG = 0.0
+                var sumB = 0.0
+                var sumSq = 0.0
+                var n = 0
+                val step = max(1, (x1 - x0) / 8)
+                var y = y0
+                while (y < y1) {
+                    var x = x0
+                    while (x < x1) {
+                        val p = bmp.getPixel(x, y)
+                        val pr = Color.red(p).toDouble()
+                        val pg = Color.green(p).toDouble()
+                        val pb = Color.blue(p).toDouble()
+                        sumR += pr
+                        sumG += pg
+                        sumB += pb
+                        val lum = 0.299 * pr + 0.587 * pg + 0.114 * pb
+                        sumSq += lum * lum
+                        n++
+                        x += step
+                    }
+                    y += step
+                }
+                if (n == 0) continue
+                val mr = (sumR / n).toFloat()
+                val mg = (sumG / n).toFloat()
+                val mb = (sumB / n).toFloat()
+                val mLum = 0.299 * mr + 0.587 * mg + 0.114 * mb
+                val variance = max(0.0, sumSq / n - mLum * mLum)
+                stats.add(PatchStat(sqrt(variance).toFloat(), mr, mg, mb))
+            }
+        }
+        if (stats.isEmpty()) return floatArrayOf(120f, 80f, 50f)
+        val pick = stats.sortedBy { it.std }.take(4)
+        val rs = pick.map { it.r }.sorted()
+        val gs = pick.map { it.g }.sorted()
+        val bs = pick.map { it.b }.sorted()
+        val mid = pick.size / 2
+        return floatArrayOf(rs[mid], gs[mid], bs[mid])
     }
 
     private fun classifyCell(
-        b: Bitmap,
-        x0: Int,
-        y0: Int,
-        x1: Int,
-        y1: Int,
-        bgR: Int,
-        bgG: Int,
-        bgB: Int,
-        myOrange: Boolean
+        bmp: Bitmap,
+        cellX: Float,
+        cellY: Float,
+        cellW: Float,
+        cellH: Float,
+        bg: FloatArray,
+        playerOrange: Boolean
     ): Int {
-        val w = x1 - x0
-        val h = y1 - y0
-        if (w < 4 || h < 4) return 0
-        val ix0 = x0 + (w * 0.14f).toInt()
-        val ix1 = x1 - (w * 0.14f).toInt()
-        val iy0 = y0 + (h * 0.14f).toInt()
-        val iy1 = y1 - (h * 0.14f).toInt()
-        val bx0 = x0 + (w * 0.18f).toInt()
-        val bx1 = x1 - (w * 0.18f).toInt()
-        val by0 = y0 + (h * 0.18f).toInt()
-        val by1 = y1 - (h * 0.18f).toInt()
-        val cx0 = x0 + (w * 0.28f).toInt()
-        val cx1 = x1 - (w * 0.28f).toInt()
-        val cy0 = y0 + (h * 0.28f).toInt()
-        val cy1 = y1 - (h * 0.28f).toInt()
+        // Inner 72% box (14% margin from all 4 edges) ignores green selection brackets [ ]
+        val x0 = (cellX + cellW * 0.14f).toInt().coerceIn(0, bmp.width - 1)
+        val x1 = (cellX + cellW * 0.86f).toInt().coerceIn(x0 + 1, bmp.width)
+        val y0 = (cellY + cellH * 0.14f).toInt().coerceIn(0, bmp.height - 1)
+        val y1 = (cellY + cellH * 0.86f).toInt().coerceIn(y0 + 1, bmp.height)
+
+        val midX = (x0 + x1) / 2
+        val midY = (y0 + y1) / 2
+        val step = max(1, (x1 - x0) / 18)
 
         var total = 0
-        var white = 0
-        var teal = 0
+        var bgDiff = 0
+        var whiteCnt = 0
+        var tealCnt = 0
+        var sumR = 0.0
+        var sumRSq = 0.0
+        var centerCnt = 0
+        var centerSatSum = 0.0
+        var darkCnt = 0
+        var darkLeft = 0
+        var darkRight = 0
+        var leftTotal = 0
+        var rightTotal = 0
         var capCount = 0
         var tlCap = 0
         var trCap = 0
         var blCap = 0
         var brCap = 0
-        var bgTot = 0
-        var bgDiff = 0
-        var innerTotal = 0
-        var innerDark = 0
-        var innerDarkLeft = 0
-        var innerDarkRight = 0
-        var centerN = 0
-        var centerSum = 0.0
-        var centerSq = 0.0
-        var centerSatSum = 0.0
-        val stepX = maxOf(1, w / 42)
-        val stepY = maxOf(1, h / 42)
 
-        for (y in y0 until y1 step stepY) for (x in x0 until x1 step stepX) {
-            val color = b.getPixel(x, y)
-            val r = Color.red(color)
-            val g = Color.green(color)
-            val bl = Color.blue(color)
-            total++
-            if (abs(r - g) < 20 && bl > 120) white++
-            val mx = max(r, max(g, bl))
-            val mn = min(r, min(g, bl))
-            val isTeal = bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25
-            val isOr = r > 155 && g in 55..155 && bl < 105 && (r - bl) > 70
-            val isRing = r > 150 && g > 145 && bl > 130 && abs(r - bl) < 40
-            if (isTeal) teal++
-            if ((isOr || isRing || isTeal) &&
-                abs(r - bgR) + abs(g - bgG) + abs(bl - bgB) > 55 &&
-                x in (x0 + 3) until (x1 - 3) && y in (y0 + 3) until (y1 - 3)
-            ) {
-                capCount++
-                val fx = (x - x0).toFloat() / w
-                val fy = (y - y0).toFloat() / h
-                if (fx < 0.30f && fy < 0.35f) tlCap++
-                if (fx > 0.70f && fy < 0.35f) trCap++
-                if (fx < 0.30f && fy > 0.65f) blCap++
-                if (fx > 0.70f && fy > 0.65f) brCap++
-            }
-            if (x in bx0 until bx1 && y in by0 until by1) {
-                bgTot++
-                if (abs(r - bgR) + abs(g - bgG) + abs(bl - bgB) > 65) bgDiff++
-            }
-            if (x in ix0 until ix1 && y in iy0 until iy1) {
-                innerTotal++
-                if (r < 75 && g < 75 && bl < 75) {
-                    innerDark++
-                    if (x < x0 + w / 2) innerDarkLeft++ else innerDarkRight++
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val p = bmp.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val bl = Color.blue(p)
+                val mx = max(r, max(g, bl))
+                val mn = min(r, min(g, bl))
+                val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
+
+                val dr = abs(r - bg[0])
+                val dg = abs(g - bg[1])
+                val db = abs(bl - bg[2])
+                if (dr + dg + db > 55f) bgDiff++
+
+                if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
+                if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
+
+                sumR += r
+                sumRSq += r.toDouble() * r.toDouble()
+
+                val isDark = r < 70 && g < 70 && bl < 70
+                if (isDark) darkCnt++
+                if (x < midX) {
+                    leftTotal++
+                    if (isDark) darkLeft++
+                } else {
+                    rightTotal++
+                    if (isDark) darkRight++
                 }
-            }
-            if (x in cx0..cx1 && y in cy0..cy1) {
-                centerN++
-                centerSum += r
-                centerSq += r.toDouble() * r
-                centerSatSum += (mx - mn)
-            }
-        }
-        if (total < 2 || bgTot < 2 || innerTotal < 2 || centerN == 0) return 0
-        val bgDiffPct = bgDiff * 100f / bgTot
-        if (bgDiffPct < 55f) return 0
 
-        val half = innerTotal / 2f
-        val mean = centerSum / centerN
-        val stdR = sqrt(maxOf(0.0, centerSq / centerN - mean * mean))
-        val centerSatAvg = centerSatSum / centerN
-        val whitePct = white * 100f / total
-        val tealPct = teal * 100f / total
-        val darkPct = innerDark * 100f / innerTotal
-        val darkLeftPct = innerDarkLeft * 100f / half
-        val darkRightPct = innerDarkRight * 100f / half
-        val diagCapPct = if (capCount > 10) ((tlCap - trCap) + (brCap - blCap)) * 100f / capCount else 0f
+                // Orange cap pixels for row-independent diagonal stacked-cap King detection
+                if (r > 150 && (r - bl) > 50 && g in 50..185) {
+                    capCount++
+                    if (x < midX && y < midY) tlCap++
+                    else if (x >= midX && y < midY) trCap++
+                    else if (x < midX && y >= midY) blCap++
+                    else brCap++
+                }
+
+                val dx = abs(x - midX) / (max(1, x1 - x0).toFloat() * 0.5f)
+                val dy = abs(y - midY) / (max(1, y1 - y0).toFloat() * 0.5f)
+                if (dx < 0.45f && dy < 0.45f) {
+                    centerCnt++
+                    centerSatSum += sat
+                }
+
+                total++
+                x += step
+            }
+            y += step
+        }
+
+        if (total == 0) return MakhosEngine.EMPTY
+        val bgDiffPct = bgDiff * 100f / total
+        // Filters out faded ghost caps (~44%) and faint brown rings (~6%)
+        if (bgDiffPct < 55f) return MakhosEngine.EMPTY
+
+        val whitePct = whiteCnt * 100f / total
+        val tealPct = tealCnt * 100f / total
+        val meanR = sumR / total
+        val stdR = sqrt(max(0.0, sumRSq / total - meanR * meanR))
+        val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
+        val darkPct = darkCnt * 100f / total
+        val darkLeftPct = if (leftTotal > 0) darkLeft * 100f / leftTotal else 0f
+        val darkRightPct = if (rightTotal > 0) darkRight * 100f / rightTotal else 0f
+        val diagCapPct = if (capCount > 0) ((tlCap - trCap) + (brCap - blCap)) * 100f / capCount else 0f
 
         val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
         val isDefaultWhite = whitePct >= 15f && tealPct < 2.0f && centerSatAvg < 28.0
-        val orangeKing = diagCapPct >= 5.0f ||
-            darkPct > 10.0f || (darkLeftPct - darkRightPct) > 5.0f
-        val whiteKing = (darkLeftPct - darkRightPct) > 12.0f || darkPct > 24.0f
 
-        return if (myOrange) {
-            if (isDefaultOrange) {
-                if (orangeKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
-            } else {
-                if (whiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+        val isOrangeKing = diagCapPct >= 5.0f || darkPct > 10.0f || (darkLeftPct - darkRightPct) > 5.0f
+        val isWhiteKing = (darkLeftPct - darkRightPct) > 12.0f || darkPct > 24.0f
+
+        return if (playerOrange) {
+            when {
+                isDefaultOrange -> if (isOrangeKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
+                isDefaultWhite -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+                else -> if (isWhiteKing || isOrangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
             }
         } else {
-            if (isDefaultWhite) {
-                if (whiteKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
-            } else {
-                if (orangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+            when {
+                isDefaultWhite -> if (isWhiteKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
+                isDefaultOrange -> if (isOrangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+                else -> if (isWhiteKing || isOrangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
             }
         }
     }
 
-    private fun setOverlayVisible(visible: Boolean) {
-        val update = Runnable {
-            val state = if (visible) View.VISIBLE else View.INVISIBLE
-            scanButton?.visibility = state
-            colorButton?.visibility = state
-            fromPill?.visibility = state
-            toPill?.visibility = state
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) update.run()
-        else mainHandler.post(update)
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) { }
 
-    private fun updateColorButton() {
-        val button = colorButton ?: return
-        when (playerOrange) {
-            true -> {
-                button.text = "เรา:ส้ม"
-                button.setBackgroundColor(Color.rgb(230, 81, 0))
-                button.setTextColor(Color.WHITE)
-            }
-            false -> {
-                button.text = "เรา:ขาว"
-                button.setBackgroundColor(Color.rgb(238, 238, 238))
-                button.setTextColor(Color.BLACK)
-            }
-            null -> {
-                button.text = "เลือกสีก่อน!"
-                button.setBackgroundColor(Color.rgb(211, 47, 47))
-                button.setTextColor(Color.WHITE)
-            }
-        }
-    }
-
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density + 0.5f).toInt()
-
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
-    override fun onInterrupt() = Unit
+    override fun onInterrupt() { }
 
     override fun onDestroy() {
         super.onDestroy()
-        listOfNotNull(scanButton, colorButton, fromPill, toPill).forEach {
-            try { wm.removeView(it) } catch (_: Exception) { }
-        }
+        try { scanButton?.let { wm.removeView(it) } } catch (_: Exception) { }
+        try { colorButton?.let { wm.removeView(it) } } catch (_: Exception) { }
+        try { fromPill?.let { wm.removeView(it) } } catch (_: Exception) { }
+        try { toPill?.let { wm.removeView(it) } } catch (_: Exception) { }
         scanButton = null
         colorButton = null
         fromPill = null
