@@ -1,1437 +1,671 @@
-package com.example.makhoshelper.service
+package com.example.makhoshelper
 
-import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
-import android.content.SharedPreferences
-import android.graphics.Bitmap
+import android.content.Intent
 import android.graphics.Color
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import android.view.Display
-import android.view.accessibility.AccessibilityEvent
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewOutlineProvider
+import android.view.accessibility.AccessibilityManager
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
-import com.example.makhoshelper.MainActivity
-import com.example.makhoshelper.engine.FreedUciEngine
-import com.example.makhoshelper.engine.MakhosEngine
-import java.util.Locale
-import java.util.concurrent.Executor
-import java.util.concurrent.Executors
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sqrt
+import androidx.appcompat.app.AppCompatActivity
 
-class MakhosOverlayService : AccessibilityService() {
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val mainExecutor = Executor { command -> mainHandler.post(command) }
-    private val worker = Executors.newSingleThreadExecutor()
+class MainActivity : AppCompatActivity() {
 
-    private lateinit var audioManager: AudioManager
-    private var audioFocusRequest: AudioFocusRequest? = null
-    private var pendingSpeakRunnable: Runnable? = null
-    private var pendingReleaseRunnable: Runnable? = null
-    private var activeUtteranceId: String? = null
+    companion object {
+        const val PREFS_NAME = "nxaim0zq_prefs"
+        const val KEY_ASSISTANT_ENABLED = "assistant_enabled"
+        const val KEY_ACTIVE_GAME = "active_game"
+        const val KEY_MAKHOS_MODE = "makhos_play_mode"
 
-    private var tts: TextToSpeech? = null
-    @Volatile private var ttsReady = false
-    @Volatile private var ttsThai = true
-    @Volatile private var announcedStart = false
+        const val MODE_FAST_WIN = "FAST_WIN"
+        const val MODE_COMBO_TRAP = "COMBO_TRAP"
+        const val MODE_BALANCED = "BALANCED"
+    }
 
-    @Volatile private var autoRunning = false
-    private var pollInFlight = false
-    private var lastShotAtMs = 0L
+    private lateinit var hubScroll: ScrollView
+    private lateinit var makhosScroll: ScrollView
 
-    private var prevThumb: IntArray? = null
-    private var prevBotClockThumb: IntArray? = null
-    private var prevTopClockThumb: IntArray? = null
-    private var prevWasOurTurn: Boolean? = null
-    private var lastKnownOrange: Boolean? = null
+    private lateinit var hubStatusText: TextView
+    private lateinit var makhosHubBadge: TextView
 
-    private var lastSpokenKey: String? = null
-    private var lastSpokenText: String? = null
-    private var lastSpokenAtMs = 0L
+    private lateinit var permStatusText: TextView
+    private lateinit var permActionBtn: TextView
+    private lateinit var toggleAssistantBtn: TextView
+    private lateinit var activeHintText: TextView
 
-    private val pollRunnable = Runnable { pollOnce() }
+    private val modeCards = LinkedHashMap<String, LinearLayout>()
+    private val modeChecks = LinkedHashMap<String, TextView>()
 
-    private lateinit var prefs: SharedPreferences
-    @Volatile private var currentPlayMode: String = MainActivity.MODE_FAST_WIN
+    private var showingMakhosPage = false
 
-    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
-        when (key) {
-            MainActivity.KEY_ASSISTANT_ENABLED, MainActivity.KEY_ACTIVE_GAME -> {
-                mainHandler.post { syncAssistantState(sp) }
-            }
-            MainActivity.KEY_MAKHOS_MODE -> {
-                currentPlayMode = sp.getString(
-                    MainActivity.KEY_MAKHOS_MODE,
-                    MainActivity.MODE_FAST_WIN
-                ) ?: MainActivity.MODE_FAST_WIN
-                lastSpokenKey = null
-            }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        window.statusBarColor = Color.parseColor("#0B0B0F")
+        window.navigationBarColor = Color.parseColor("#0B0B0F")
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0B0B0F"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        hubScroll = buildHubPage()
+        makhosScroll = buildMakhosPage()
+        makhosScroll.visibility = View.GONE
+
+        root.addView(hubScroll)
+        root.addView(makhosScroll)
+        setContentView(root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshUi()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (showingMakhosPage) {
+            showHubPage()
+        } else {
+            super.onBackPressed()
         }
     }
 
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-        val speechAttrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-        audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(speechAttrs)
-            .setOnAudioFocusChangeListener { }
-            .build()
-        FreedUciEngine.init(this)
-        prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        currentPlayMode = prefs.getString(
-            MainActivity.KEY_MAKHOS_MODE,
-            MainActivity.MODE_FAST_WIN
-        ) ?: MainActivity.MODE_FAST_WIN
-        prefs.registerOnSharedPreferenceChangeListener(prefsListener)
-        initTts()
-        // Pre-warm Freed V2 quietly so it is instant the moment user taps "เปิดตัวช่วย"
-        worker.execute { FreedUciEngine.warmup() }
-        syncAssistantState(prefs)
+    private fun showHubPage() {
+        showingMakhosPage = false
+        makhosScroll.visibility = View.GONE
+        hubScroll.visibility = View.VISIBLE
+        refreshUi()
     }
 
-    private fun syncAssistantState(sp: SharedPreferences) {
-        val enabled = sp.getBoolean(MainActivity.KEY_ASSISTANT_ENABLED, false)
-        val game = sp.getString(MainActivity.KEY_ACTIVE_GAME, "makhos") ?: "makhos"
-        val shouldRun = enabled && game == "makhos"
-        if (shouldRun && !autoRunning) {
-            startAutoMode()
-        } else if (!shouldRun && autoRunning) {
-            stopAutoMode()
+    private fun showMakhosPage() {
+        showingMakhosPage = true
+        hubScroll.visibility = View.GONE
+        makhosScroll.visibility = View.VISIBLE
+        refreshUi()
+    }
+
+    private fun buildHubPage(): ScrollView {
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
-    }
 
-    private fun initTts() {
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val engine = tts ?: return@TextToSpeech
-                val thRes = engine.setLanguage(Locale("th", "TH"))
-                if (thRes == TextToSpeech.LANG_MISSING_DATA || thRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    engine.setLanguage(Locale.US)
-                    ttsThai = false
-                } else {
-                    ttsThai = true
-                }
-                engine.setSpeechRate(1.15f)
-                engine.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(20), dp(18), dp(28))
+        }
+
+        // Hero Cover Card (Mikey)
+        val heroCard = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(220)
+            ).apply { bottomMargin = dp(22) }
+            background = roundBg("#16161F", "#33E5B84B", 22, 1)
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BACKGROUND
+        }
+
+        val coverImg = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(R.drawable.app_cover)
+        }
+        heroCard.addView(coverImg)
+
+        val scrim = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#180B0B0F"),
+                    Color.parseColor("#660B0B0F"),
+                    Color.parseColor("#F00B0B0F")
                 )
-                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) { }
+            )
+        }
+        heroCard.addView(scrim)
 
-                    override fun onDone(utteranceId: String?) {
-                        scheduleReleaseAudioFocus(utteranceId, 150L)
-                    }
+        val heroTextBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.BOTTOM
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
 
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        scheduleReleaseAudioFocus(utteranceId, 150L)
-                    }
+        val hubTag = TextView(this).apply {
+            text = "AI ENGINE HUB"
+            setTextColor(Color.parseColor("#E5B84B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = roundBg("#B312121A", "#80E5B84B", 99, 1)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        heroTextBox.addView(hubTag)
 
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                        scheduleReleaseAudioFocus(utteranceId, 150L)
-                    }
+        val appTitle = TextView(this).apply {
+            text = "nxaim0zq"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        heroTextBox.addView(appTitle)
 
-                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                        if (!interrupted) {
-                            scheduleReleaseAudioFocus(utteranceId, 150L)
-                        }
-                    }
-                })
-                ttsReady = true
-                if (autoRunning && !announcedStart) {
-                    announcedStart = true
-                    speak(if (ttsThai) "เริ่มแล้ว" else "Started")
-                }
+        hubStatusText = TextView(this).apply {
+            text = "ยังไม่เปิดตัวช่วย • เลือกเกมด้านล่าง"
+            setTextColor(Color.parseColor("#B8B8C7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(3), 0, 0)
+        }
+        heroTextBox.addView(hubStatusText)
+        heroCard.addView(heroTextBox)
+        container.addView(heroCard)
+
+        // Section Label
+        val sectionTitle = TextView(this).apply {
+            text = "เลือกเกมที่ต้องการ"
+            setTextColor(Color.parseColor("#E5E5F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        container.addView(sectionTitle)
+
+        // Game 1: Thai Checkers (Active)
+        val makhosCard = buildGameCard(
+            iconSymbol = "♟",
+            iconBgHex = "#292214",
+            iconColorHex = "#E5B84B",
+            title = "หมากฮอสไทย (GameIndy)",
+            subtitle = "Freed V2 AI • 3 โหมดชนะ 100% • เสียงบอกตาเดิน",
+            badgeText = "พร้อมใช้งาน",
+            isReady = true
+        ) {
+            showMakhosPage()
+        }
+        makhosHubBadge = makhosCard.second
+        container.addView(makhosCard.first)
+
+        // Game 2: Block Puzzle (Coming Soon)
+        val blockCard = buildGameCard(
+            iconSymbol = "▦",
+            iconBgHex = "#1A1D29",
+            iconColorHex = "#7B8AB8",
+            title = "เกมต่อบล็อก (Block Puzzle)",
+            subtitle = "เอนจินช่วยคำนวณวางบล็อกอัตโนมัติ",
+            badgeText = "เร็วๆ นี้",
+            isReady = false
+        ) {
+            Toast.makeText(this, "เกมต่อบล็อก เตรียมเพิ่มในอัปเดตถัดไปครับ", Toast.LENGTH_SHORT).show()
+        }
+        container.addView(blockCard.first)
+
+        // Game 3: Future Engine Slot
+        val moreCard = buildGameCard(
+            iconSymbol = "✦",
+            iconBgHex = "#1A1A24",
+            iconColorHex = "#7A7A90",
+            title = "เกมกระดาน / เอนจินอื่นๆ",
+            subtitle = "รองรับการเพิ่มเกมใหม่ในอนาคต",
+            badgeText = "เร็วๆ นี้",
+            isReady = false
+        ) {
+            Toast.makeText(this, "พร้อมรองรับเกมใหม่เพิ่มในอนาคตครับ", Toast.LENGTH_SHORT).show()
+        }
+        container.addView(moreCard.first)
+
+        scroll.addView(container)
+        return scroll
+    }
+        private fun buildGameCard(
+        iconSymbol: String,
+        iconBgHex: String,
+        iconColorHex: String,
+        title: String,
+        subtitle: String,
+        badgeText: String,
+        isReady: Boolean,
+        onClick: () -> Unit
+    ): Pair<LinearLayout, TextView> {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = if (isReady) {
+                roundBg("#15151E", "#4DE5B84B", 18, 1)
+            } else {
+                roundBg("#121219", "#242432", 18, 1)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+            setOnClickListener { onClick() }
+        }
+
+        val iconView = TextView(this).apply {
+            text = iconSymbol
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(iconColorHex))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            background = roundBg(iconBgHex, "#00000000", 14, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply {
+                marginEnd = dp(14)
             }
         }
-    }
+        card.addView(iconView)
 
-    private fun speak(text: String) {
-        if (!ttsReady) return
-        mainHandler.post {
-            try {
-                pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
-                pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
-                val uttId = "makhos_${System.currentTimeMillis()}"
-                activeUtteranceId = uttId
-                audioFocusRequest?.let { audioManager.requestAudioFocus(it) }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
 
-                val speakTask = Runnable {
-                    try {
-                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, uttId)
-                    } catch (_: Exception) {
-                        scheduleReleaseAudioFocus(uttId, 150L)
-                    }
-                }
-                pendingSpeakRunnable = speakTask
-                // Wait 120ms so music apps (e.g. Pure Tuber) pause cleanly before first syllable
-                mainHandler.postDelayed(speakTask, 120L)
+        val titleView = TextView(this).apply {
+            text = title
+            setTextColor(if (isReady) Color.WHITE else Color.parseColor("#9C9CB0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        textCol.addView(titleView)
 
-                // Safety fallback so music always resumes even if TTS callback is missed
-                scheduleReleaseAudioFocus(uttId, 4500L)
-            } catch (_: Exception) {
-                releaseAudioFocusNow()
+        val subView = TextView(this).apply {
+            text = subtitle
+            setTextColor(Color.parseColor("#88889E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(3), 0, 0)
+        }
+        textCol.addView(subView)
+        card.addView(textCol)
+
+        val badge = TextView(this).apply {
+            text = badgeText
+            setTextColor(if (isReady) Color.parseColor("#E5B84B") else Color.parseColor("#77778C"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = if (isReady) {
+                roundBg("#292214", "#66E5B84B", 99, 1)
+            } else {
+                roundBg("#1C1C26", "#2C2C3A", 99, 1)
             }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) }
         }
+        card.addView(badge)
+
+        return card to badge
     }
 
-    private fun scheduleReleaseAudioFocus(utteranceId: String?, delayMs: Long) {
-        mainHandler.post {
-            if (utteranceId != null && utteranceId != activeUtteranceId) return@post
-            pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
-            val releaseTask = Runnable {
-                if (utteranceId == null || utteranceId == activeUtteranceId) {
-                    releaseAudioFocusNow()
-                }
-            }
-            pendingReleaseRunnable = releaseTask
-            mainHandler.postDelayed(releaseTask, delayMs)
+    private fun buildMakhosPage(): ScrollView {
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
-    }
 
-    private fun releaseAudioFocusNow() {
-        try {
-            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        } catch (_: Exception) { }
-    }
-
-    private fun startAutoMode() {
-        if (Build.VERSION.SDK_INT < 30) {
-            showToast("ต้องใช้ Android 11+")
-            return
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(28))
         }
-        if ((serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0) {
-            showToast("เปิด canTakeScreenshot ใน config ก่อน")
-            return
+
+        // Top Bar
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(18) }
         }
-        autoRunning = true
-        announcedStart = false
-        resetAllState()
-        worker.execute { FreedUciEngine.warmup() }
-        if (ttsReady) {
-            announcedStart = true
-            speak(if (ttsThai) "เริ่มแล้ว" else "Started")
+
+        val backBtn = TextView(this).apply {
+            text = "← กลับ"
+            setTextColor(Color.parseColor("#E5B84B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(12), dp(8), dp(14), dp(8))
+            background = roundBg("#171722", "#33E5B84B", 12, 1)
+            setOnClickListener { showHubPage() }
         }
-        scheduleNextPoll(250L)
-    }
+        topBar.addView(backBtn)
 
-    private fun stopAutoMode() {
-        autoRunning = false
-        mainHandler.removeCallbacks(pollRunnable)
-        pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
-        try { tts?.stop() } catch (_: Exception) { }
-        releaseAudioFocusNow()
-        resetAllState()
-    }
-
-    private fun resetAllState() {
-        prevThumb = null
-        prevBotClockThumb = null
-        prevTopClockThumb = null
-        prevWasOurTurn = null
-        lastKnownOrange = null
-        lastSpokenKey = null
-        lastSpokenText = null
-        lastSpokenAtMs = 0L
-    }
-        private fun showToast(msg: String) {
-        mainHandler.post {
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        val pageTitle = TextView(this).apply {
+            text = "หมากฮอสไทย"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-    }
+        topBar.addView(pageTitle)
 
-    private fun boardNum(r: Int, c: Int, playerOrange: Boolean): Int {
-        val idx = r * 4 + c / 2 + 1
-        return if (!playerOrange) 33 - idx else idx
-    }
-
-    private fun formatMoveSpeech(move: MakhosEngine.Move, orange: Boolean): String {
-        val joiner = if (ttsThai) " ไป " else " to "
-        return if (move.path.size > 2) {
-            move.path.joinToString(joiner) { boardNum(it.first, it.second, orange).toString() }
-        } else {
-            "${boardNum(move.fromRow, move.fromCol, orange)}$joiner${boardNum(move.toRow, move.toCol, orange)}"
+        val miniAvatar = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(R.drawable.app_cover)
+            background = roundBg("#171722", "#80E5B84B", 99, 1)
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BACKGROUND
         }
-    }
+        topBar.addView(miniAvatar)
+        container.addView(topBar)
 
-    private fun scheduleNextPoll(minDelayMs: Long = 100L) {
-        if (!autoRunning) return
-        mainHandler.removeCallbacks(pollRunnable)
-        val elapsed = System.currentTimeMillis() - lastShotAtMs
-        val waitMs = max(minDelayMs, 1050L - elapsed)
-        mainHandler.postDelayed(pollRunnable, waitMs)
-    }
+        // Permission Status Card
+        val permCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = roundBg("#15151E", "#282838", 16, 1)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(16) }
+        }
 
-    private fun pollOnce() {
-        if (!autoRunning || pollInFlight) return
-        pollInFlight = true
-        lastShotAtMs = System.currentTimeMillis()
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    var hardware: Bitmap? = null
-                    try {
-                        hardware = Bitmap.wrapHardwareBuffer(
-                            screenshot.hardwareBuffer,
-                            screenshot.colorSpace
-                        )
-                        val bitmap = hardware?.copy(Bitmap.Config.ARGB_8888, false)
-                        try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
-                        if (bitmap == null || !autoRunning) {
-                            bitmap?.recycle()
-                            pollInFlight = false
-                            scheduleNextPoll()
-                            return
-                        }
-                        worker.execute {
-                            try {
-                                processAutoFrame(bitmap)
-                            } catch (_: Exception) {
-                            } finally {
-                                bitmap.recycle()
-                                mainHandler.post {
-                                    pollInFlight = false
-                                    scheduleNextPoll()
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {
-                        try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
-                        pollInFlight = false
-                        scheduleNextPoll()
-                    }
-                }
+        permStatusText = TextView(this).apply {
+            text = "สิทธิ์การเข้าถึง: กำลังตรวจสอบ..."
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        permCard.addView(permStatusText)
 
-                override fun onFailure(errorCode: Int) {
-                    pollInFlight = false
-                    scheduleNextPoll(1150L)
-                }
-            }
+        val permDesc = TextView(this).apply {
+            text = "เปิดสิทธิ์ค้างไว้ได้เลย ระบบจะยังไม่เริ่มทำงานจนกว่าคุณจะกดปุ่มเปิดตัวช่วยด้านล่าง"
+            setTextColor(Color.parseColor("#8D8DA3"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(4), 0, 0)
+        }
+        permCard.addView(permDesc)
+
+        permActionBtn = TextView(this).apply {
+            text = "ไปเปิดสิทธิ์การเข้าถึง"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#0B0B0F"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = roundBg("#E5B84B", "#00000000", 12, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+            setOnClickListener { openAccessibilitySettings() }
+        }
+        permCard.addView(permActionBtn)
+        container.addView(permCard)
+
+        // Playstyle Mode Selector
+        val modeHeader = TextView(this).apply {
+            text = "เลือกสไตล์การเล่น (ชนะ 100% ทุกโหมด)"
+            setTextColor(Color.parseColor("#E5E5F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        container.addView(modeHeader)
+
+        addModeOption(
+            container,
+            MODE_FAST_WIN,
+            "⚡ ปิดเกมไวเด็ดขาด (โหมดปัจจุบัน)",
+            "โหมดที่เล่นอยู่ตอนนี้ • ใช้ Freed V2 ตรงๆ ปิดเกมเร็วและชัวร์ 100%"
         )
+        addModeOption(
+            container,
+            MODE_COMBO_TRAP,
+            "🔥 กินรวดเหนือชั้น (เก็บหมากเยอะ)",
+            "ไม่แลกหมาก 1-1 มั่วๆ วางช็อตกินรวดหลายต่อ เหลือหมากเยอะ ปิดเกมเหนือชั้น ชนะ 100%"
+        )
+        addModeOption(
+            container,
+            MODE_BALANCED,
+            "⚖️ บาลานซ์คุมกระดาน (สมดุล)",
+            "รักษาหมากและคุมตำแหน่งสมดุลทั้งรุก-รับ ชนะ 100%"
+        )
+
+        // Main Big Toggle Button
+        toggleAssistantBtn = TextView(this).apply {
+            text = "▶ เปิดตัวช่วยหมากฮอส"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#0B0B0F"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = roundBg("#E5B84B", "#00000000", 16, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+            setOnClickListener { onToggleAssistantClicked() }
+        }
+        container.addView(toggleAssistantBtn)
+
+        activeHintText = TextView(this).apply {
+            text = "สถานะ: ปิดอยู่ (ยังไม่เริ่มทำงาน)"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#8E8EA4"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(10), 0, 0)
+        }
+        container.addView(activeHintText)
+
+        scroll.addView(container)
+        return scroll
     }
-
-    private fun processAutoFrame(bitmap: Bitmap) {
-        if (!autoRunning) return
-        val w = bitmap.width.toFloat()
-        val h = bitmap.height.toFloat()
-        val landscape = w > h
-
-        val boardLeft = if (landscape) w * 0.561f else 0f
-        val boardTop = if (landscape) 0f else h * 0.277f
-        val boardW = if (landscape) w * 0.429f else w
-        val boardH = if (landscape) h else w
-        val cellW = boardW / 8f
-        val cellH = boardH / 8f
-
-        // 0) Guard: stay silent outside GameIndy (check brown wood checkerboard background)
-        val topBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 0..3)
-        val botBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 4..7)
-        if (!isWoodBoard(topBg, botBg)) {
-            prevThumb = null
-            prevBotClockThumb = null
-            prevTopClockThumb = null
-            prevWasOurTurn = null
-            lastSpokenKey = null
-            lastSpokenText = null
-            return
-        }
-
-        // 1) Detect our turn using BOTH player timers (avatar yellow ring + clock tick) AND brackets:
-        //    - Online (landscape): top/bottom avatar yellow timer ring (instant) + top/bottom clock tick
-        //      overrides stuck green brackets when opponent lags
-        //    - Bot (portrait): bottom/top clock tick + green brackets
-        val bracketCells = findGreenBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
-        val goldCells = findGoldBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
-
-        val curBotClock = if (landscape) {
-            sampleRectThumb(bitmap, w * 0.14f, h * 0.92f, w * 0.11f, h * 0.06f)
-        } else {
-            sampleRectThumb(bitmap, w * 0.52f, h * 0.950f, w * 0.20f, h * 0.034f)
-        }
-        val curTopClock = if (landscape) {
-            sampleRectThumb(bitmap, w * 0.14f, h * 0.09f, w * 0.11f, h * 0.06f)
-        } else {
-            sampleRectThumb(bitmap, w * 0.52f, h * 0.068f, w * 0.20f, h * 0.032f)
-        }
-        val botClockTicked = prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
-        val topClockTicked = prevTopClockThumb != null && isClockChanged(prevTopClockThumb!!, curTopClock)
-        prevBotClockThumb = curBotClock
-        prevTopClockThumb = curTopClock
-
-        val isOurTurn = if (landscape) {
-            val topYellow = sampleYellowPct(bitmap, w * 0.050f, h * 0.015f, w * 0.062f, h * 0.130f)
-            val botYellow = sampleYellowPct(bitmap, w * 0.050f, h * 0.855f, w * 0.062f, h * 0.130f)
-            val topTimerActive = (topYellow >= 3.0f && botYellow < 1.5f) || (topClockTicked && !botClockTicked)
-            val botTimerActive = (botYellow >= 3.0f && topYellow < 1.5f) || (botClockTicked && !topClockTicked)
-            when {
-                topTimerActive -> false
-                botTimerActive -> true
-                else -> bracketCells.isNotEmpty()
-            }
-        } else {
-            when {
-                topClockTicked -> false
-                botClockTicked -> true
-                bracketCells.isNotEmpty() -> true
-                else -> false
+        private fun addModeOption(parent: LinearLayout, modeKey: String, title: String, desc: String) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundBg("#15151E", "#262636", 14, 1)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+            setOnClickListener {
+                getPrefs().edit().putString(KEY_MAKHOS_MODE, modeKey).apply()
+                refreshUi()
             }
         }
 
-        // 2) Smart overlay filter:
-        //    - Normal moves & small capture smoke/sparks: treat like air, calculate immediately!
-        //    - Heavy multi-capture banner / giant cap covering board center: pause 1 frame to clear
-        val curThumb = sampleBoardThumb(bitmap, boardLeft, boardTop, boardW, boardH)
-        val prev = prevThumb
-        prevThumb = curThumb
-        prevWasOurTurn = isOurTurn
-        if (prev != null && hasHeavyCenterOverlay(prev, curThumb)) {
-            return
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val now = System.currentTimeMillis()
-        if (isOurTurn) {
-            handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now)
-        } else {
-            lastSpokenKey = null
-            lastSpokenText = null
+        val titleTv = TextView(this).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTypeface(null, Typeface.BOLD)
         }
-    }
+        col.addView(titleTv)
 
-    private fun sampleYellowPct(
-        bmp: Bitmap,
-        left: Float,
-        top: Float,
-        rectW: Float,
-        rectH: Float
-    ): Float {
-        val cols = 20
-        val rows = 20
-        var hits = 0
-        var total = 0
-        for (gy in 0 until rows) {
-            val y = (top + rectH * (gy + 0.5f) / rows).toInt().coerceIn(0, bmp.height - 1)
-            for (gx in 0 until cols) {
-                val x = (left + rectW * (gx + 0.5f) / cols).toInt().coerceIn(0, bmp.width - 1)
-                val p = bmp.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                if (r > 195 && g > 165 && b < 85 && (r - b) > 130 && (g - b) > 105) {
-                    hits++
-                }
-                total++
+        val descTv = TextView(this).apply {
+            text = desc
+            setTextColor(Color.parseColor("#9292A8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(3), 0, 0)
+        }
+        col.addView(descTv)
+        row.addView(col)
+
+        val checkTv = TextView(this).apply {
+            text = ""
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E5B84B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                marginStart = dp(8)
             }
         }
-        return if (total > 0) hits * 100f / total else 0f
+        row.addView(checkTv)
+
+        modeCards[modeKey] = row
+        modeChecks[modeKey] = checkTv
+        parent.addView(row)
     }
 
-    private fun isWoodBoard(topBg: FloatArray, botBg: FloatArray): Boolean {
-        fun ok(bg: FloatArray): Boolean {
-            val r = bg[0]
-            val g = bg[1]
-            val b = bg[2]
-            return r in 105f..215f && g in 60f..150f && b in 30f..110f && (r - g) > 25f && (g - b) > 15f
-        }
-        return ok(topBg) && ok(botBg)
-    }
-
-    private fun handleOurTurn(
-        bitmap: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float,
-        topBg: FloatArray,
-        botBg: FloatArray,
-        bracketCells: List<Pair<Int, Int>>,
-        goldCells: List<Pair<Int, Int>>,
-        now: Long
-    ) {
-        val orange = detectPlayerOrangeSafe(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
-        lastKnownOrange = orange
-
-        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
-        if (!isValidBoardState(board)) return
-
-        // If OUR piece currently has the gold/yellow bracket [ ], we either just moved or are tapping it — do not speak!
-        for ((gr, gc) in goldCells) {
-            val p = board[gr][gc]
-            if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
+    private fun onToggleAssistantClicked() {
+        val prefs = getPrefs()
+        val currentlyOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false)
+        if (!currentlyOn) {
+            if (!isAccessibilityEnabled()) {
+                Toast.makeText(this, "กรุณาเปิดสิทธิ์การเข้าถึงให้ nxaim0zq ก่อนครับ", Toast.LENGTH_LONG).show()
+                openAccessibilitySettings()
                 return
             }
-        }
-
-        val boardKey = buildBoardKey(orange, board)
-
-        // Repeat the move every 4.5 seconds if user hasn't moved yet (smooth with background music)
-        if (boardKey == lastSpokenKey && lastSpokenText != null) {
-            if (now - lastSpokenAtMs >= 4500L) {
-                lastSpokenAtMs = now
-                speak(lastSpokenText!!)
-            }
-            return
-        }
-
-        // Instant forced single move (0.01s) when Thai Checkers leaves only 1 legal move
-        val forced = findSingleForcedMove(board)
-        val move = forced ?: selectMoveByPlayMode(board) ?: return
-        if (!autoRunning) return
-
-        val moveSpeech = formatMoveSpeech(move, orange)
-        val speech = if (move.captures.size >= 2 && ttsThai) {
-            "กิน ${move.captures.size} ต่อ $moveSpeech"
+            prefs.edit()
+                .putString(KEY_ACTIVE_GAME, "makhos")
+                .putBoolean(KEY_ASSISTANT_ENABLED, true)
+                .apply()
+            Toast.makeText(this, "เปิดตัวช่วยหมากฮอสแล้ว เข้าเกมได้เลยครับ", Toast.LENGTH_SHORT).show()
         } else {
-            moveSpeech
+            prefs.edit()
+                .putBoolean(KEY_ASSISTANT_ENABLED, false)
+                .apply()
+            Toast.makeText(this, "หยุดตัวช่วยแล้วครับ", Toast.LENGTH_SHORT).show()
         }
-
-        lastSpokenKey = boardKey
-        lastSpokenText = speech
-        lastSpokenAtMs = System.currentTimeMillis()
-        speak(speech)
+        refreshUi()
     }
-        private fun selectMoveByPlayMode(board: Array<IntArray>): MakhosEngine.Move? {
-        val pieceCount = countPieces(board)
-        if (currentPlayMode == MainActivity.MODE_FAST_WIN) {
-            val timeMs = if (pieceCount <= 6) 1200L else 1600L
-            return FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
-                ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
+
+    private fun refreshUi() {
+        val prefs = getPrefs()
+        val permOk = isAccessibilityEnabled()
+        val isOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false) && permOk
+        val selectedMode = prefs.getString(KEY_MAKHOS_MODE, MODE_FAST_WIN) ?: MODE_FAST_WIN
+
+        // Update Hub Page
+        if (isOn) {
+            hubStatusText.text = "● กำลังทำงาน: หมากฮอสไทย (${modeShortName(selectedMode)})"
+            hubStatusText.setTextColor(Color.parseColor("#34D399"))
+            makhosHubBadge.text = "กำลังทำงาน"
+            makhosHubBadge.setTextColor(Color.parseColor("#34D399"))
+            makhosHubBadge.background = roundBg("#112920", "#6634D399", 99, 1)
+        } else {
+            hubStatusText.text = "○ ยังไม่เปิดตัวช่วย • แตะที่เกมเพื่อตั้งค่าและเริ่ม"
+            hubStatusText.setTextColor(Color.parseColor("#B8B8C7"))
+            makhosHubBadge.text = "พร้อมใช้งาน"
+            makhosHubBadge.setTextColor(Color.parseColor("#E5B84B"))
+            makhosHubBadge.background = roundBg("#292214", "#66E5B84B", 99, 1)
         }
 
-        // 1) Get Freed V2's #1 best move & exact winning evaluation (also warms 128 MB Hash)
-        val baseTimeMs = if (pieceCount <= 6) 1050L else 1450L
-        val freedBest = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = baseTimeMs)
-            ?: return MakhosEngine.findBestMove(board, isPlayerTurn = true)
-
-        // Keep opening book moves intact (16 pieces) and keep immediate multi-captures
-        if (pieceCount >= 16 || freedBest.captures.size >= 2) {
-            return freedBest
+        // Update Permission Card
+        if (permOk) {
+            permStatusText.text = "สิทธิ์การเข้าถึง: เปิดเรียบร้อย ✓"
+            permStatusText.setTextColor(Color.parseColor("#34D399"))
+            permActionBtn.visibility = View.GONE
+        } else {
+            permStatusText.text = "สิทธิ์การเข้าถึง: ยังไม่ได้เปิด"
+            permStatusText.setTextColor(Color.parseColor("#F59E0B"))
+            permActionBtn.visibility = View.VISIBLE
         }
 
-        val allMoves = generateAllMoves(board, forPlayer = true)
-        if (allMoves.size <= 1) return freedBest
-
-        val freedStyle = scoreStyleMove(board, freedBest, currentPlayMode)
-        val candidates = allMoves
-            .filter { !(it.fromRow == freedBest.fromRow && it.fromCol == freedBest.fromCol && it.toRow == freedBest.toRow && it.toCol == freedBest.toCol) }
-            .map { it to scoreStyleMove(board, it, currentPlayMode) }
-            .filter { it.second >= freedStyle + 60 }
-            .sortedByDescending { it.second }
-            .take(2)
-
-        if (candidates.isEmpty()) return freedBest
-
-        // 2) Verify top stylish candidates with Freed V2 so 100% win strength is NEVER compromised
-        val allowedMargin = if (currentPlayMode == MainActivity.MODE_COMBO_TRAP) 25 else 15
-        val freedScore = freedBest.score
-        var bestPick = freedBest
-        var bestStyle = freedStyle
-
-        for ((cand, candStyle) in candidates) {
-            if (!autoRunning) return freedBest
-            val afterUs = applyMove(board, cand, forPlayer = true)
-            val oppMoves = generateAllMoves(afterUs, forPlayer = false)
-            val ourVerifiedScore = if (oppMoves.isEmpty()) {
-                99999
+        // Update Mode Cards
+        for ((key, card) in modeCards) {
+            val active = (key == selectedMode)
+            card.background = if (active) {
+                roundBg("#201C14", "#E5B84B", 14, 2)
             } else {
-                val oppReply = FreedUciEngine.findBestMove(afterUs, isPlayerTurn = false, moveTimeMs = 300L)
-                    ?: continue
-                -oppReply.score
+                roundBg("#15151E", "#262636", 14, 1)
             }
-
-            val keepsWin = ourVerifiedScore >= freedScore - allowedMargin &&
-                (freedScore < 0 || ourVerifiedScore >= 0) &&
-                (freedScore < 400 || ourVerifiedScore >= 350)
-
-            if (keepsWin && candStyle > bestStyle) {
-                bestPick = cand
-                bestStyle = candStyle
-            }
-        }
-        return bestPick
-    }
-
-    private fun scoreStyleMove(board: Array<IntArray>, move: MakhosEngine.Move, mode: String): Int {
-        var score = 0
-        val afterUs = applyMove(board, move, forPlayer = true)
-        val oppReplies = generateAllMoves(afterUs, forPlayer = false)
-        if (oppReplies.isEmpty()) return 5000
-
-        val isComboMode = (mode == MainActivity.MODE_COMBO_TRAP)
-        val maxOppCap = oppReplies.maxOf { it.captures.size }
-        val oppMustCapture = oppReplies.all { it.captures.isNotEmpty() }
-
-        // Reward immediate multi-captures
-        if (move.captures.size >= 2) {
-            score += move.captures.size * 320
+            modeChecks[key]?.text = if (active) "✓" else ""
         }
 
-        // Preserve pieces: strongly prefer lines where opponent cannot immediately recapture (no 1-for-1 trade)
-        if (maxOppCap == 0) {
-            score += if (isComboMode) 220 else 160
-        } else if (move.captures.size > 0 && maxOppCap == move.captures.size) {
-            score -= if (isComboMode) 150 else 90
-        }
-
-        // Multi-capture trap detection (check if our move sets up a 2+ capture combo next turn)
-        var minNextCap = 99
-        var maxNextCap = 0
-        for (opp in oppReplies.take(4)) {
-            val afterOpp = applyMove(afterUs, opp, forPlayer = false)
-            val ourNext = generateAllMoves(afterOpp, forPlayer = true)
-            val bestCap = ourNext.maxOfOrNull { it.captures.size } ?: 0
-            if (bestCap < minNextCap) minNextCap = bestCap
-            if (bestCap > maxNextCap) maxNextCap = bestCap
-        }
-        if (minNextCap == 99) minNextCap = 0
-
-        if (oppMustCapture && minNextCap >= 2) {
-            // Forced bait-and-combo trap (opponent must take 1, then we multi-capture 2+!)
-            score += if (isComboMode) 650 else 300
-        } else if (isComboMode && maxNextCap >= 2 && maxOppCap == 0) {
-            // Threatens multi-capture next turn without losing a piece
-            score += 180
-        }
-
-        // Safe promotion to King
-        val movedPiece = board[move.fromRow][move.fromCol]
-        if (movedPiece == MakhosEngine.P_MAN && move.toRow == 0 && maxOppCap == 0) {
-            score += 180
-        }
-
-        // Solid connected formation & back-row defense (keeps pieces alive)
-        val drs = intArrayOf(1, 1)
-        val dcs = intArrayOf(-1, 1)
-        for (i in 0..1) {
-            val sr = move.toRow + drs[i]
-            val sc = move.toCol + dcs[i]
-            if (sr in 0..7 && sc in 0..7) {
-                val sp = afterUs[sr][sc]
-                if (sp == MakhosEngine.P_MAN || sp == MakhosEngine.P_KING) {
-                    score += 22
-                }
-            }
-        }
-        if (move.fromRow != 7 && afterUs[7].any { it == MakhosEngine.P_MAN }) {
-            score += 20
-        }
-        return score
-    }
-
-    private fun applyMove(board: Array<IntArray>, move: MakhosEngine.Move, forPlayer: Boolean): Array<IntArray> {
-        val next = Array(8) { r -> board[r].clone() }
-        val piece = next[move.fromRow][move.fromCol]
-        next[move.fromRow][move.fromCol] = MakhosEngine.EMPTY
-        for ((cr, cc) in move.captures) {
-            next[cr][cc] = MakhosEngine.EMPTY
-        }
-        val finalPiece = when {
-            forPlayer && piece == MakhosEngine.P_MAN && move.toRow == 0 -> MakhosEngine.P_KING
-            !forPlayer && piece == MakhosEngine.O_MAN && move.toRow == 7 -> MakhosEngine.O_KING
-            else -> piece
-        }
-        next[move.toRow][move.toCol] = finalPiece
-        return next
-    }
-
-    private fun generateAllMoves(board: Array<IntArray>, forPlayer: Boolean): List<MakhosEngine.Move> {
-        val captures = ArrayList<MakhosEngine.Move>()
-        val myMan = if (forPlayer) MakhosEngine.P_MAN else MakhosEngine.O_MAN
-        val myKing = if (forPlayer) MakhosEngine.P_KING else MakhosEngine.O_KING
-        val oppMan = if (forPlayer) MakhosEngine.O_MAN else MakhosEngine.P_MAN
-        val oppKing = if (forPlayer) MakhosEngine.O_KING else MakhosEngine.P_KING
-        val promoRow = if (forPlayer) 0 else 7
-        val manDirs = if (forPlayer) arrayOf(-1 to -1, -1 to 1) else arrayOf(1 to -1, 1 to 1)
-        val kingDirs = arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
-
-        fun dfsJumps(
-            fromR: Int,
-            fromC: Int,
-            r: Int,
-            c: Int,
-            king: Boolean,
-            path: MutableList<Pair<Int, Int>>,
-            caps: MutableList<Pair<Int, Int>>,
-            capSet: MutableSet<Int>
-        ) {
-            var extended = false
-            val dirs = if (king) kingDirs else manDirs
-            for ((dr, dc) in dirs) {
-                var nr = r + dr
-                var nc = c + dc
-                if (king) {
-                    while (nr in 0..7 && nc in 0..7 && (board[nr][nc] == MakhosEngine.EMPTY || (nr == fromR && nc == fromC))) {
-                        nr += dr
-                        nc += dc
-                    }
-                }
-                if (nr !in 0..7 || nc !in 0..7) continue
-                val p = board[nr][nc]
-                if (p != oppMan && p != oppKing) continue
-                val capKey = nr * 8 + nc
-                if (capSet.contains(capKey)) continue
-                val lr = nr + dr
-                val lc = nc + dc
-                if (lr !in 0..7 || lc !in 0..7) continue
-                val land = board[lr][lc]
-                if (land != MakhosEngine.EMPTY && !(lr == fromR && lc == fromC)) continue
-
-                extended = true
-                path.add(lr to lc)
-                caps.add(nr to nc)
-                capSet.add(capKey)
-                val promoted = !king && lr == promoRow
-                if (promoted) {
-                    captures.add(
-                        MakhosEngine.Move(fromR, fromC, lr, lc, ArrayList(caps), 0, ArrayList(path))
-                    )
-                } else {
-                    dfsJumps(fromR, fromC, lr, lc, king, path, caps, capSet)
-                }
-                capSet.remove(capKey)
-                caps.removeAt(caps.size - 1)
-                path.removeAt(path.size - 1)
-            }
-            if (!extended && caps.isNotEmpty()) {
-                captures.add(
-                    MakhosEngine.Move(fromR, fromC, r, c, ArrayList(caps), 0, ArrayList(path))
-                )
-            }
-        }
-
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p == myMan || p == myKing) {
-                    dfsJumps(r, c, r, c, p == myKing, mutableListOf(r to c), mutableListOf(), HashSet())
-                }
-            }
-        }
-        if (captures.isNotEmpty()) return captures
-
-        val quiets = ArrayList<MakhosEngine.Move>()
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p != myMan && p != myKing) continue
-                val king = (p == myKing)
-                val dirs = if (king) kingDirs else manDirs
-                for ((dr, dc) in dirs) {
-                    var nr = r + dr
-                    var nc = c + dc
-                    while (nr in 0..7 && nc in 0..7 && board[nr][nc] == MakhosEngine.EMPTY) {
-                        quiets.add(
-                            MakhosEngine.Move(r, c, nr, nc, emptyList(), 0, listOf(r to c, nr to nc))
-                        )
-                        if (!king) break
-                        nr += dr
-                        nc += dc
-                    }
-                }
-            }
-        }
-        return quiets
-    }
-        private fun isValidBoardState(board: Array<IntArray>): Boolean {
-        var playerCount = 0
-        var oppCount = 0
-        for (r in 0..7) {
-            for (c in 0..7) {
-                if ((r + c) % 2 != 1) continue
-                when (board[r][c]) {
-                    MakhosEngine.P_MAN, MakhosEngine.P_KING -> playerCount++
-                    MakhosEngine.O_MAN, MakhosEngine.O_KING -> oppCount++
-                }
-            }
-        }
-        return playerCount in 1..8 && oppCount in 1..8
-    }
-
-    private fun countPieces(board: Array<IntArray>): Int {
-        var count = 0
-        for (r in 0..7) {
-            for (c in 0..7) {
-                if ((r + c) % 2 == 1 && board[r][c] != MakhosEngine.EMPTY) count++
-            }
-        }
-        return count
-    }
-
-    private fun findSingleForcedMove(board: Array<IntArray>): MakhosEngine.Move? {
-        val captures = ArrayList<MakhosEngine.Move>()
-        val dirs = arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
-
-        fun dfsJumps(
-            fromR: Int,
-            fromC: Int,
-            r: Int,
-            c: Int,
-            king: Boolean,
-            path: MutableList<Pair<Int, Int>>,
-            caps: MutableList<Pair<Int, Int>>,
-            capSet: MutableSet<Int>
-        ) {
-            if (captures.size > 1) return
-            var extended = false
-            val dEnd = if (king) 3 else 1
-            for (d in 0..dEnd) {
-                val dr = dirs[d].first
-                val dc = dirs[d].second
-                var nr = r + dr
-                var nc = c + dc
-                if (king) {
-                    while (nr in 0..7 && nc in 0..7 && (board[nr][nc] == MakhosEngine.EMPTY || (nr == fromR && nc == fromC))) {
-                        nr += dr
-                        nc += dc
-                    }
-                }
-                if (nr !in 0..7 || nc !in 0..7) continue
-                val piece = board[nr][nc]
-                if (piece != MakhosEngine.O_MAN && piece != MakhosEngine.O_KING) continue
-                val capKey = nr * 8 + nc
-                if (capSet.contains(capKey)) continue
-                val lr = nr + dr
-                val lc = nc + dc
-                if (lr !in 0..7 || lc !in 0..7) continue
-                val land = board[lr][lc]
-                if (land != MakhosEngine.EMPTY && !(lr == fromR && lc == fromC)) continue
-
-                extended = true
-                path.add(lr to lc)
-                caps.add(nr to nc)
-                capSet.add(capKey)
-                val promoted = !king && lr == 0
-                if (promoted) {
-                    captures.add(
-                        MakhosEngine.Move(fromR, fromC, lr, lc, ArrayList(caps), 0, ArrayList(path))
-                    )
-                } else {
-                    dfsJumps(fromR, fromC, lr, lc, king, path, caps, capSet)
-                }
-                capSet.remove(capKey)
-                caps.removeAt(caps.size - 1)
-                path.removeAt(path.size - 1)
-                if (captures.size > 1) return
-            }
-            if (!extended && caps.isNotEmpty()) {
-                captures.add(
-                    MakhosEngine.Move(fromR, fromC, r, c, ArrayList(caps), 0, ArrayList(path))
-                )
-            }
-        }
-
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
-                    dfsJumps(r, c, r, c, p == MakhosEngine.P_KING, mutableListOf(r to c), mutableListOf(), HashSet())
-                    if (captures.size > 1) return null
-                }
-            }
-        }
-        if (captures.size == 1) return captures[0]
-
-        val quiets = ArrayList<MakhosEngine.Move>()
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p != MakhosEngine.P_MAN && p != MakhosEngine.P_KING) continue
-                val king = p == MakhosEngine.P_KING
-                val dEnd = if (king) 3 else 1
-                for (d in 0..dEnd) {
-                    val dr = dirs[d].first
-                    val dc = dirs[d].second
-                    var nr = r + dr
-                    var nc = c + dc
-                    while (nr in 0..7 && nc in 0..7 && board[nr][nc] == MakhosEngine.EMPTY) {
-                        quiets.add(
-                            MakhosEngine.Move(r, c, nr, nc, emptyList(), 0, listOf(r to c, nr to nc))
-                        )
-                        if (quiets.size > 1) return null
-                        if (!king) break
-                        nr += dr
-                        nc += dc
-                    }
-                }
-            }
-        }
-        return if (quiets.size == 1) quiets[0] else null
-    }
-
-    private fun readBoard(
-        bitmap: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float,
-        topBg: FloatArray,
-        botBg: FloatArray,
-        orange: Boolean
-    ): Array<IntArray> {
-        val board = Array(8) { IntArray(8) { MakhosEngine.EMPTY } }
-        for (r in 0..7) {
-            val bg = if (r <= 3) topBg else botBg
-            for (c in 0..7) {
-                if ((r + c) % 2 != 1) continue
-                val cellX = boardLeft + c * cellW
-                val cellY = boardTop + r * cellH
-                board[r][c] = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, orange)
-            }
-        }
-        return board
-    }
-
-    private fun findGreenBracketCells(
-        bmp: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float
-    ): List<Pair<Int, Int>> {
-        val result = ArrayList<Pair<Int, Int>>()
-        val dxs = floatArrayOf(0.06f, 0.10f, 0.90f, 0.94f)
-        val dys = floatArrayOf(0.06f, 0.10f, 0.14f, 0.86f, 0.90f, 0.94f)
-        for (r in 0..7) {
-            for (c in 0..7) {
-                if ((r + c) % 2 != 1) continue
-                val cx = boardLeft + c * cellW
-                val cy = boardTop + r * cellH
-                var gCnt = 0
-                for (dx in dxs) {
-                    val x = (cx + cellW * dx).toInt().coerceIn(0, bmp.width - 1)
-                    for (dy in dys) {
-                        val y = (cy + cellH * dy).toInt().coerceIn(0, bmp.height - 1)
-                        val p = bmp.getPixel(x, y)
-                        val rr = Color.red(p)
-                        val gg = Color.green(p)
-                        val bb = Color.blue(p)
-                        if (gg > 155 && gg - rr > 55 && gg - bb > 55) gCnt++
-                    }
-                }
-                if (gCnt >= 3) result.add(r to c)
-            }
-        }
-        return result
-    }
-
-    private fun findGoldBracketCells(
-        bmp: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float
-    ): List<Pair<Int, Int>> {
-        val result = ArrayList<Pair<Int, Int>>()
-        val dxs = floatArrayOf(0.06f, 0.10f, 0.90f, 0.94f)
-        val dys = floatArrayOf(0.06f, 0.10f, 0.14f, 0.86f, 0.90f, 0.94f)
-        for (r in 0..7) {
-            for (c in 0..7) {
-                if ((r + c) % 2 != 1) continue
-                val cx = boardLeft + c * cellW
-                val cy = boardTop + r * cellH
-                var goldCnt = 0
-                for (dx in dxs) {
-                    val x = (cx + cellW * dx).toInt().coerceIn(0, bmp.width - 1)
-                    for (dy in dys) {
-                        val y = (cy + cellH * dy).toInt().coerceIn(0, bmp.height - 1)
-                        val p = bmp.getPixel(x, y)
-                        val rr = Color.red(p)
-                        val gg = Color.green(p)
-                        val bb = Color.blue(p)
-                        if (rr > 180 && gg > 135 && bb < 70 && (rr - bb) > 125 && (gg - bb) > 85) {
-                            goldCnt++
-                        }
-                    }
-                }
-                if (goldCnt >= 3) result.add(r to c)
-            }
-        }
-        return result
-    }
-
-    private fun sampleBoardThumb(
-        bmp: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        boardW: Float,
-        boardH: Float
-    ): IntArray {
-        val size = 48
-        val out = IntArray(size * size * 3)
-        var idx = 0
-        for (gy in 0 until size) {
-            val y = (boardTop + boardH * (gy + 0.5f) / size).toInt().coerceIn(0, bmp.height - 1)
-            for (gx in 0 until size) {
-                val x = (boardLeft + boardW * (gx + 0.5f) / size).toInt().coerceIn(0, bmp.width - 1)
-                val p = bmp.getPixel(x, y)
-                out[idx++] = Color.red(p)
-                out[idx++] = Color.green(p)
-                out[idx++] = Color.blue(p)
-            }
-        }
-        return out
-    }
-        private fun hasHeavyCenterOverlay(a: IntArray, b: IntArray): Boolean {
-        if (a.size != b.size) return false
-        val size = 48
-        val totalPixels = size * size
-        var fullChanged = 0
-        var centerPixels = 0
-        var centerChanged = 0
-        for (gy in 0 until size) {
-            val inCenterY = gy in 12..35
-            for (gx in 0 until size) {
-                val idx = (gy * size + gx) * 3
-                val dr = abs(a[idx] - b[idx])
-                val dg = abs(a[idx + 1] - b[idx + 1])
-                val db = abs(a[idx + 2] - b[idx + 2])
-                val diff = max(dr, max(dg, db)) > 24
-                if (diff) fullChanged++
-                if (inCenterY && gx in 12..35) {
-                    centerPixels++
-                    if (diff) centerChanged++
-                }
-            }
-        }
-        val fullPct = fullChanged * 100f / totalPixels
-        val centerPct = if (centerPixels > 0) centerChanged * 100f / centerPixels else 0f
-        return centerPct > 8.0f || fullPct > 14.0f
-    }
-
-    private fun detectPlayerOrangeSafe(
-        bmp: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float,
-        bracketCells: List<Pair<Int, Int>>
-    ): Boolean {
-        var orangeSum = 0f
-        var whiteSum = 0f
-        var validVotes = 0
-        for ((r, c) in bracketCells) {
-            val patch = samplePatch8x8(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
-            val o = max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
-            val w = max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
-            if (max(o, w) >= 0.55f) {
-                orangeSum += o
-                whiteSum += w
-                validVotes++
-            }
-        }
-        if (validVotes > 0 && abs(orangeSum - whiteSum) >= 0.08f * validVotes) {
-            return orangeSum >= whiteSum
-        }
-        return lastKnownOrange ?: detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
-    }
-
-    private fun detectPlayerOrangeFromBoard(
-        bmp: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float
-    ): Boolean {
-        var botOrange = 0f
-        var botWhite = 0f
-        for (r in 5..7) {
-            for (c in 0..7) {
-                if ((r + c) % 2 != 1) continue
-                val patch = samplePatch8x8(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
-                val o = max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
-                val w = max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
-                if (max(o, w) >= 0.55f) {
-                    if (o >= w) botOrange += o else botWhite += w
-                }
-            }
-        }
-        return botOrange >= botWhite
-    }
-
-    private fun sampleRectThumb(
-        bmp: Bitmap,
-        left: Float,
-        top: Float,
-        rectW: Float,
-        rectH: Float
-    ): IntArray {
-        val cols = 24
-        val rows = 10
-        val out = IntArray(cols * rows * 3)
-        var idx = 0
-        for (gy in 0 until rows) {
-            val y = (top + rectH * (gy + 0.5f) / rows).toInt().coerceIn(0, bmp.height - 1)
-            for (gx in 0 until cols) {
-                val x = (left + rectW * (gx + 0.5f) / cols).toInt().coerceIn(0, bmp.width - 1)
-                val p = bmp.getPixel(x, y)
-                out[idx++] = Color.red(p)
-                out[idx++] = Color.green(p)
-                out[idx++] = Color.blue(p)
-            }
-        }
-        return out
-    }
-
-    private fun isClockChanged(a: IntArray, b: IntArray): Boolean {
-        if (a.size != b.size) return false
-        val pixels = a.size / 3
-        var changed = 0
-        var i = 0
-        while (i < a.size) {
-            val dr = abs(a[i] - b[i])
-            val dg = abs(a[i + 1] - b[i + 1])
-            val db = abs(a[i + 2] - b[i + 2])
-            if (max(dr, max(dg, db)) > 25) changed++
-            i += 3
-        }
-        return changed * 100f / pixels >= 1.2f
-    }
-
-    private fun buildBoardKey(orange: Boolean, board: Array<IntArray>): String {
-        val sb = StringBuilder(40)
-        sb.append(if (orange) 'O' else 'W')
-        for (r in 0..7) {
-            for (c in 0..7) {
-                if ((r + c) % 2 != 1) continue
-                sb.append(
-                    when (board[r][c]) {
-                        MakhosEngine.P_MAN -> 'p'
-                        MakhosEngine.P_KING -> 'P'
-                        MakhosEngine.O_MAN -> 'o'
-                        MakhosEngine.O_KING -> 'O'
-                        else -> '.'
-                    }
-                )
-            }
-        }
-        return sb.toString()
-    }
-
-    // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
-    private val T_OM = intArrayOf(
-        0x9C5D3D, 0x9E6040, 0xA4643F, 0xAD673A, 0xAF683A, 0xA86F44, 0xA16F48, 0xA2724C,
-        0xA66544, 0xB16E47, 0xBE7948, 0xCA8E5D, 0xCA905E, 0xBD804D, 0xAE7548, 0xA97951,
-        0xA86643, 0xB4784C, 0xA29C83, 0xA0AC9A, 0x95A899, 0x909A86, 0xAD7F56, 0xB2774B,
-        0xA96840, 0xBC8656, 0x86A59D, 0x78A7AA, 0x6AA2A6, 0x72A5A4, 0xB3926C, 0xBF7844,
-        0xA86A40, 0xCE874B, 0xB49872, 0xAA9777, 0xA29779, 0xA89879, 0xC98E5B, 0xBF7842,
-        0x935E3C, 0xC57638, 0xD69357, 0xD59E68, 0xD29C69, 0xD59762, 0xCE7C3F, 0xA86A3C,
-        0x8B5638, 0x96582D, 0xC57A3E, 0xDA985D, 0xDA995F, 0xD08549, 0xAC6431, 0x925A39,
-        0x965A3B, 0x804C2F, 0x844E27, 0xA26535, 0xA66838, 0x94582E, 0x885231, 0x925A3C
-    )
-
-    private val T_OK = intArrayOf(
-        0x926541, 0xA16A3E, 0xB57141, 0xB77242, 0xAA6439, 0xA16542, 0x946742, 0x967449,
-        0x9B6F42, 0xA0835E, 0xBF8A5E, 0xBE7C4B, 0xB27D51, 0xBC7849, 0xA3683A, 0x936E44,
-        0xB57746, 0xA28B70, 0xC48755, 0xAD8F6E, 0x8F9C8E, 0xB39D80, 0xC4895D, 0xAB6639,
-        0xC37A43, 0xA97B54, 0xCB834A, 0xAF8F6D, 0x759A9A, 0x779B9C, 0x9A9989, 0xAD6C46,
-        0xB36D39, 0xAB6737, 0xCF854B, 0xC28B5F, 0x9A8871, 0x69878A, 0x648B93, 0x947361,
-        0x8B5630, 0x925429, 0xC98048, 0xD09866, 0xBE845A, 0x9F7E64, 0x7E7A73, 0xA4694F,
-        0x7C4E33, 0x6A4026, 0xA65E2F, 0xCC8756, 0xC9885A, 0xBD6E45, 0xAD6241, 0xA25231,
-        0x8A5737, 0x75472E, 0x784324, 0x9B552E, 0xAF5F38, 0xAB522D, 0x984C29, 0x88492C
-    )
-
-    private val T_WM = intArrayOf(
-        0xA95A47, 0x9D5F4D, 0x926557, 0x7B6457, 0x6D6051, 0x735D4C, 0x805D45, 0x967150,
-        0x945A46, 0x876B5C, 0x888175, 0x858175, 0x787567, 0x6F6B5E, 0x675948, 0x87664A,
-        0x715442, 0x827F74, 0x8A8A7E, 0x838274, 0x7D7A6C, 0x736F61, 0x6D695C, 0x725944,
-        0x695748, 0x95958B, 0x898A7D, 0x8D8E81, 0x8A8A7C, 0x7B7769, 0x7C7A6E, 0x6C5746,
-        0x6C5544, 0xA09E94, 0x9C9C8E, 0x9B9C8D, 0x969686, 0x8D8A7C, 0x8E897C, 0x725844,
-        0x764E37, 0x8E8274, 0xA9A79A, 0xA7A899, 0xA1A192, 0x999588, 0x897C6D, 0x7C543D,
-        0x8D5437, 0x73513D, 0x87786B, 0x90887B, 0x8F8679, 0x877769, 0x785744, 0x8D563B,
-        0x945738, 0x804C31, 0x67442F, 0x6C5140, 0x6E5241, 0x6A4732, 0x7C4C32, 0x93583A
-    )
-
-    private val T_WK = intArrayOf(
-        0x956042, 0x705A48, 0x5B584C, 0x494A3C, 0x423F35, 0x605645, 0x8A694E, 0xA37C54,
-        0x6F5746, 0x646257, 0x4E4E43, 0x57564C, 0x64645A, 0x75756C, 0x7E786D, 0x837058,
-        0x6A665A, 0x4F4F46, 0x605F56, 0x71716A, 0x82827A, 0x8C8C83, 0x9A9A92, 0x97968C,
-        0x6F6E64, 0x4C4C44, 0x727269, 0x888880, 0xA2A29A, 0xA4A49C, 0x9E9F97, 0xBABAB4,
-        0x645D52, 0x52534A, 0x77786F, 0x95958C, 0xADADA4, 0xAEAEA6, 0xA6A79E, 0xB9B9B3,
-        0x5E4433, 0x464236, 0x6B6C63, 0x94968E, 0xACACA5, 0xAFAFA8, 0xACADA4, 0x9F9B90,
-        0x814D33, 0x503424, 0x443A30, 0x76746C, 0x999790, 0xA29E98, 0x90867C, 0x725745,
-        0x985A3B, 0x844F34, 0x5F3B27, 0x533A2A, 0x624C3D, 0x684E3E, 0x6E4A34, 0x885237
-    )
-
-    private fun samplePatch8x8(
-        bmp: Bitmap,
-        cellX: Float,
-        cellY: Float,
-        cellW: Float,
-        cellH: Float
-    ): FloatArray {
-        val margin = 0.08f
-        val x0 = cellX + cellW * margin
-        val y0 = cellY + cellH * margin
-        val spanW = cellW * (1f - 2f * margin)
-        val spanH = cellH * (1f - 2f * margin)
-        val out = FloatArray(64 * 3)
-        for (gy in 0 until 8) {
-            val py0 = (y0 + spanH * gy / 8f).toInt().coerceIn(0, bmp.height - 1)
-            val py1 = (y0 + spanH * (gy + 1) / 8f).toInt().coerceIn(py0 + 1, bmp.height)
-            for (gx in 0 until 8) {
-                val px0 = (x0 + spanW * gx / 8f).toInt().coerceIn(0, bmp.width - 1)
-                val px1 = (x0 + spanW * (gx + 1) / 8f).toInt().coerceIn(px0 + 1, bmp.width)
-                var sr = 0f
-                var sg = 0f
-                var sb = 0f
-                var cnt = 0
-                val sy = max(1, (py1 - py0) / 3)
-                val sx = max(1, (px1 - px0) / 3)
-                var yy = py0
-                while (yy < py1) {
-                    var xx = px0
-                    while (xx < px1) {
-                        val p = bmp.getPixel(xx, yy)
-                        sr += Color.red(p)
-                        sg += Color.green(p)
-                        sb += Color.blue(p)
-                        cnt++
-                        xx += sx
-                    }
-                    yy += sy
-                }
-                val idx = (gy * 8 + gx) * 3
-                val inv = if (cnt > 0) 1f / cnt else 0f
-                out[idx] = sr * inv
-                out[idx + 1] = sg * inv
-                out[idx + 2] = sb * inv
-            }
-        }
-        return out
-    }
-        private fun nccRgb(patch: FloatArray, tpl: IntArray): Float {
-        var meanP = 0f
-        var meanT = 0f
-        for (i in 0 until 64) {
-            val pIdx = i * 3
-            val c = tpl[i]
-            meanP += patch[pIdx] + patch[pIdx + 1] + patch[pIdx + 2]
-            meanT += ((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF)
-        }
-        meanP /= 192f
-        meanT /= 192f
-        var num = 0f
-        var denP = 0f
-        var denT = 0f
-        for (i in 0 until 64) {
-            val pIdx = i * 3
-            val c = tpl[i]
-            val pr = patch[pIdx] - meanP
-            val pg = patch[pIdx + 1] - meanP
-            val pb = patch[pIdx + 2] - meanP
-            val tr = ((c shr 16) and 0xFF) - meanT
-            val tg = ((c shr 8) and 0xFF) - meanT
-            val tb = (c and 0xFF) - meanT
-            num += pr * tr + pg * tg + pb * tb
-            denP += pr * pr + pg * pg + pb * pb
-            denT += tr * tr + tg * tg + tb * tb
-        }
-        val den = sqrt(denP * denT)
-        return if (den > 1e-4f) num / den else 0f
-    }
-
-    private fun estimateHalfBg(
-        bmp: Bitmap,
-        boardLeft: Float,
-        boardTop: Float,
-        cellW: Float,
-        cellH: Float,
-        rows: IntRange
-    ): FloatArray {
-        data class PatchStat(val std: Float, val r: Float, val g: Float, val b: Float)
-        val stats = ArrayList<PatchStat>()
-        for (r in rows) {
-            for (c in 0..7) {
-                if ((r + c) % 2 != 1) continue
-                val x0 = (boardLeft + c * cellW + cellW * 0.25f).toInt().coerceIn(0, bmp.width - 1)
-                val x1 = (boardLeft + c * cellW + cellW * 0.75f).toInt().coerceIn(x0 + 1, bmp.width)
-                val y0 = (boardTop + r * cellH + cellH * 0.25f).toInt().coerceIn(0, bmp.height - 1)
-                val y1 = (boardTop + r * cellH + cellH * 0.75f).toInt().coerceIn(y0 + 1, bmp.height)
-
-                var sumR = 0.0
-                var sumG = 0.0
-                var sumB = 0.0
-                var sumSq = 0.0
-                var n = 0
-                val step = max(1, (x1 - x0) / 8)
-                var y = y0
-                while (y < y1) {
-                    var x = x0
-                    while (x < x1) {
-                        val p = bmp.getPixel(x, y)
-                        val pr = Color.red(p).toDouble()
-                        val pg = Color.green(p).toDouble()
-                        val pb = Color.blue(p).toDouble()
-                        sumR += pr
-                        sumG += pg
-                        sumB += pb
-                        val lum = 0.299 * pr + 0.587 * pg + 0.114 * pb
-                        sumSq += lum * lum
-                        n++
-                        x += step
-                    }
-                    y += step
-                }
-                if (n == 0) continue
-                val mr = (sumR / n).toFloat()
-                val mg = (sumG / n).toFloat()
-                val mb = (sumB / n).toFloat()
-                val mLum = 0.299 * mr + 0.587 * mg + 0.114 * mb
-                val variance = max(0.0, sumSq / n - mLum * mLum)
-                stats.add(PatchStat(sqrt(variance).toFloat(), mr, mg, mb))
-            }
-        }
-        if (stats.isEmpty()) return floatArrayOf(120f, 80f, 50f)
-        val pick = stats.sortedBy { it.std }.take(4)
-        val rs = pick.map { it.r }.sorted()
-        val gs = pick.map { it.g }.sorted()
-        val bs = pick.map { it.b }.sorted()
-        val mid = pick.size / 2
-        return floatArrayOf(rs[mid], gs[mid], bs[mid])
-    }
-
-    private fun classifyCell(
-        bmp: Bitmap,
-        cellX: Float,
-        cellY: Float,
-        cellW: Float,
-        cellH: Float,
-        bg: FloatArray,
-        playerOrange: Boolean
-    ): Int {
-        // 1) Occupancy gate (inner 72% box ignores green/gold brackets [ ], black smoke & yellow sparks)
-        val x0 = (cellX + cellW * 0.14f).toInt().coerceIn(0, bmp.width - 1)
-        val x1 = (cellX + cellW * 0.86f).toInt().coerceIn(x0 + 1, bmp.width)
-        val y0 = (cellY + cellH * 0.14f).toInt().coerceIn(0, bmp.height - 1)
-        val y1 = (cellY + cellH * 0.86f).toInt().coerceIn(y0 + 1, bmp.height)
-        val midX = (x0 + x1) / 2
-        val midY = (y0 + y1) / 2
-        val step = max(1, (x1 - x0) / 18)
-
-        var total = 0
-        var bgDiff = 0
-        var whiteCnt = 0
-        var tealCnt = 0
-        var sumR = 0.0
-        var sumRSq = 0.0
-        var centerCnt = 0
-        var centerSatSum = 0.0
-        var centerLumSum = 0.0
-        var centerLumSqSum = 0.0
-
-        var y = y0
-        while (y < y1) {
-            var x = x0
-            while (x < x1) {
-                val p = bmp.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val bl = Color.blue(p)
-                val mx = max(r, max(g, bl))
-                val mn = min(r, min(g, bl))
-
-                // Treat capture explosion black smoke & bright yellow sparks like air
-                val isSmokeOrSpark = mx < 45 || (r > 210 && g > 190 && bl < 80)
-                if (!isSmokeOrSpark) {
-                    val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
-
-                    if (abs(r - bg[0]) + abs(g - bg[1]) + abs(bl - bg[2]) > 55f) bgDiff++
-                    if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
-                    if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
-                    sumR += r
-                    sumRSq += r.toDouble() * r.toDouble()
-
-                    val dx = abs(x - midX) / (max(1, x1 - x0).toFloat() * 0.5f)
-                    val dy = abs(y - midY) / (max(1, y1 - y0).toFloat() * 0.5f)
-                    if (dx < 0.45f && dy < 0.45f) {
-                        val lum = 0.299 * r + 0.587 * g + 0.114 * bl
-                        centerCnt++
-                        centerSatSum += sat
-                        centerLumSum += lum
-                        centerLumSqSum += lum * lum
-                    }
-                    total++
-                }
-                x += step
-            }
-            y += step
-        }
-
-        if (total == 0) return MakhosEngine.EMPTY
-        if (bgDiff * 100f / total < 55f) return MakhosEngine.EMPTY
-
-        val whitePct = whiteCnt * 100f / total
-        val tealPct = tealCnt * 100f / total
-        val meanR = sumR / total
-        val stdR = sqrt(max(0.0, sumRSq / total - meanR * meanR))
-        val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
-        val centerLumMean = if (centerCnt > 0) centerLumSum / centerCnt else 0.0
-        val centerLumStd = if (centerCnt > 0) {
-            sqrt(max(0.0, centerLumSqSum / centerCnt - centerLumMean * centerLumMean))
-        } else 0.0
-
-        // Reject hollow previous-move ring (flat yellow/wood interior, no piece logo)
-        if (centerLumStd < 12.5 && whitePct < 2.0f && tealPct < 2.0f) return MakhosEngine.EMPTY
-
-        // 2) 8x8 RGB Template Matching
-        val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH)
-        val sOM = nccRgb(patch, T_OM)
-        val sOK = nccRgb(patch, T_OK)
-        val sWM = nccRgb(patch, T_WM)
-        val sWK = nccRgb(patch, T_WK)
-
-        val isDefaultOrange = whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
-        val isDefaultWhite = whitePct >= 5.0f && tealPct < 2.0f && centerSatAvg < 28.0 &&
-            max(sWM, sWK) >= 0.45f
-        val isOppWhiteKing = sWK >= 0.65f && sWK > sWM + 0.12f
-
-        return if (playerOrange) {
-            when {
-                isDefaultOrange -> if (sOK > sOM) MakhosEngine.P_KING else MakhosEngine.P_MAN
-                else -> if (isOppWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
-            }
+        // Update Toggle Button
+        if (isOn) {
+            toggleAssistantBtn.text = "■ หยุดตัวช่วย (กำลังทำงาน)"
+            toggleAssistantBtn.setTextColor(Color.WHITE)
+            toggleAssistantBtn.background = roundBg("#DC2626", "#00000000", 16, 0)
+            activeHintText.text = "สถานะ: กำลังทำงาน • โหมด ${modeShortName(selectedMode)}"
+            activeHintText.setTextColor(Color.parseColor("#34D399"))
         } else {
-            when {
-                isDefaultWhite -> if (sWK > sWM) MakhosEngine.P_KING else MakhosEngine.P_MAN
-                isDefaultOrange -> if (sOK > sOM) MakhosEngine.O_KING else MakhosEngine.O_MAN
-                else -> if (isOppWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
-            }
+            toggleAssistantBtn.text = "▶ เปิดตัวช่วยหมากฮอส"
+            toggleAssistantBtn.setTextColor(Color.parseColor("#0B0B0F"))
+            toggleAssistantBtn.background = roundBg("#E5B84B", "#00000000", 16, 0)
+            activeHintText.text = "สถานะ: ปิดอยู่ (ยังไม่เริ่มทำงานจนกว่าจะกดเปิด)"
+            activeHintText.setTextColor(Color.parseColor("#8E8EA4"))
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) { }
+    private fun modeShortName(mode: String): String = when (mode) {
+        MODE_COMBO_TRAP -> "กินรวดเหนือชั้น"
+        MODE_BALANCED -> "บาลานซ์"
+        else -> "ปิดเกมไว"
+    }
 
-    override fun onInterrupt() { }
+    private fun isAccessibilityEnabled(): Boolean {
+        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager ?: return false
+        val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+        return enabledServices.any {
+            it.resolveInfo?.serviceInfo?.packageName == packageName
+        }
+    }
 
-    override fun onDestroy() {
-        super.onDestroy()
+    private fun openAccessibilitySettings() {
         try {
-            if (::prefs.isInitialized) {
-                prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: Exception) {
+            Toast.makeText(this, "กรุณาเปิด การตั้งค่า -> การช่วยเหลือพิเศษ", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun getPrefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    private fun roundBg(fillHex: String, strokeHex: String, radiusDp: Int, strokeDp: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(Color.parseColor(fillHex))
+            if (strokeDp > 0) {
+                setStroke(dp(strokeDp), Color.parseColor(strokeHex))
             }
-        } catch (_: Exception) { }
-        stopAutoMode()
-        try { tts?.shutdown() } catch (_: Exception) { }
-        tts = null
-        FreedUciEngine.shutdown()
-        worker.shutdownNow()
+        }
     }
 }
