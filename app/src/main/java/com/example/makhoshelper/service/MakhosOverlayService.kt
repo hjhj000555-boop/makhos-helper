@@ -5,10 +5,13 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
@@ -26,6 +29,12 @@ class MakhosOverlayService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { command -> mainHandler.post(command) }
     private val worker = Executors.newSingleThreadExecutor()
+
+    private lateinit var audioManager: AudioManager
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var pendingSpeakRunnable: Runnable? = null
+    private var pendingReleaseRunnable: Runnable? = null
+    private var activeUtteranceId: String? = null
 
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
@@ -50,6 +59,15 @@ class MakhosOverlayService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        val speechAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(speechAttrs)
+            .setOnAudioFocusChangeListener { }
+            .build()
         FreedUciEngine.init(this)
         initTts()
         startAutoMode()
@@ -73,6 +91,28 @@ class MakhosOverlayService : AccessibilityService() {
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) { }
+
+                    override fun onDone(utteranceId: String?) {
+                        scheduleReleaseAudioFocus(utteranceId, 150L)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        scheduleReleaseAudioFocus(utteranceId, 150L)
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        scheduleReleaseAudioFocus(utteranceId, 150L)
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (!interrupted) {
+                            scheduleReleaseAudioFocus(utteranceId, 150L)
+                        }
+                    }
+                })
                 ttsReady = true
                 if (autoRunning && !announcedStart) {
                     announcedStart = true
@@ -86,9 +126,49 @@ class MakhosOverlayService : AccessibilityService() {
         if (!ttsReady) return
         mainHandler.post {
             try {
-                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "makhos_${System.currentTimeMillis()}")
-            } catch (_: Exception) { }
+                pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+                val uttId = "makhos_${System.currentTimeMillis()}"
+                activeUtteranceId = uttId
+                audioFocusRequest?.let { audioManager.requestAudioFocus(it) }
+
+                val speakTask = Runnable {
+                    try {
+                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, uttId)
+                    } catch (_: Exception) {
+                        scheduleReleaseAudioFocus(uttId, 150L)
+                    }
+                }
+                pendingSpeakRunnable = speakTask
+                // Wait 120ms so music apps (e.g. Pure Tuber) pause cleanly before first syllable
+                mainHandler.postDelayed(speakTask, 120L)
+
+                // Safety fallback so music always resumes even if TTS callback is missed
+                scheduleReleaseAudioFocus(uttId, 4500L)
+            } catch (_: Exception) {
+                releaseAudioFocusNow()
+            }
         }
+    }
+
+    private fun scheduleReleaseAudioFocus(utteranceId: String?, delayMs: Long) {
+        mainHandler.post {
+            if (utteranceId != null && utteranceId != activeUtteranceId) return@post
+            pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+            val releaseTask = Runnable {
+                if (utteranceId == null || utteranceId == activeUtteranceId) {
+                    releaseAudioFocusNow()
+                }
+            }
+            pendingReleaseRunnable = releaseTask
+            mainHandler.postDelayed(releaseTask, delayMs)
+        }
+    }
+
+    private fun releaseAudioFocusNow() {
+        try {
+            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        } catch (_: Exception) { }
     }
 
     private fun startAutoMode() {
@@ -114,7 +194,10 @@ class MakhosOverlayService : AccessibilityService() {
     private fun stopAutoMode() {
         autoRunning = false
         mainHandler.removeCallbacks(pollRunnable)
+        pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
         try { tts?.stop() } catch (_: Exception) { }
+        releaseAudioFocusNow()
         resetAllState()
     }
 
@@ -156,8 +239,7 @@ class MakhosOverlayService : AccessibilityService() {
         val waitMs = max(minDelayMs, 1050L - elapsed)
         mainHandler.postDelayed(pollRunnable, waitMs)
     }
-
-    private fun pollOnce() {
+        private fun pollOnce() {
         if (!autoRunning || pollInFlight) return
         pollInFlight = true
         lastShotAtMs = System.currentTimeMillis()
@@ -294,7 +376,8 @@ class MakhosOverlayService : AccessibilityService() {
             lastSpokenText = null
         }
     }
-        private fun sampleYellowPct(
+
+    private fun sampleYellowPct(
         bmp: Bitmap,
         left: Float,
         top: Float,
@@ -360,9 +443,9 @@ class MakhosOverlayService : AccessibilityService() {
 
         val boardKey = buildBoardKey(orange, board)
 
-        // Repeat the move every 2.8 seconds if user hasn't moved yet
+        // Repeat the move every 4.5 seconds if user hasn't moved yet (smooth with background music)
         if (boardKey == lastSpokenKey && lastSpokenText != null) {
-            if (now - lastSpokenAtMs >= 2800L) {
+            if (now - lastSpokenAtMs >= 4500L) {
                 lastSpokenAtMs = now
                 speak(lastSpokenText!!)
             }
@@ -391,8 +474,7 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenAtMs = System.currentTimeMillis()
         speak(speech)
     }
-
-    private fun isValidBoardState(board: Array<IntArray>): Boolean {
+        private fun isValidBoardState(board: Array<IntArray>): Boolean {
         var playerCount = 0
         var oppCount = 0
         for (r in 0..7) {
@@ -573,7 +655,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-        private fun findGoldBracketCells(
+
+    private fun findGoldBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -607,8 +690,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-
-    private fun sampleBoardThumb(
+        private fun sampleBoardThumb(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
