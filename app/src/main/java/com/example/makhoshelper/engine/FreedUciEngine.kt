@@ -7,6 +7,9 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
 
 object FreedUciEngine {
@@ -26,6 +29,7 @@ object FreedUciEngine {
     private val options = HashSet<String>()
     @Volatile private var currentBookMode = "sharp"
     @Volatile private var lastStatusSummary = "กำลังเตรียม Freed V2..."
+    private val stopWatchdog = Executors.newSingleThreadScheduledExecutor()
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -283,9 +287,11 @@ object FreedUciEngine {
     }
 
     private fun send(w: BufferedWriter, cmd: String) {
-        w.write(cmd)
-        w.write("\n")
-        w.flush()
+        synchronized(w) {
+            w.write(cmd)
+            w.write("\n")
+            w.flush()
+        }
     }
 
     private fun setOpt(w: BufferedWriter, name: String, value: String) {
@@ -358,11 +364,25 @@ object FreedUciEngine {
             send(w, "position fen $fen")
             send(w, "go movetime $moveTimeMs")
 
+            // Hard watchdog: send UCI 'stop' if search exceeds budget by >450ms so mobile never freezes
+            val finished = AtomicBoolean(false)
+            val stopFuture = stopWatchdog.schedule({
+                if (!finished.get()) {
+                    try {
+                        synchronized(w) {
+                            w.write("stop\n")
+                            w.flush()
+                        }
+                    } catch (_: Exception) { }
+                }
+            }, moveTimeMs + 450L, TimeUnit.MILLISECONDS)
+
             var bestMoveToken: String? = null
             var lastScore = 0
             var hasScore = false
             var isForcedWin = false
-            val deadline = System.currentTimeMillis() + moveTimeMs + 3500L
+            val deadline = System.currentTimeMillis() + moveTimeMs + 2500L
+            try {
             while (System.currentTimeMillis() < deadline) {
                 val line = r.readLine() ?: break
                 val trimmed = line.trim()
@@ -412,6 +432,11 @@ object FreedUciEngine {
                     }
                     break
                 }
+            }
+
+            } finally {
+                finished.set(true)
+                stopFuture.cancel(false)
             }
 
             val tok = bestMoveToken ?: return null
