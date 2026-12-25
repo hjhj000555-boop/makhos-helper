@@ -42,9 +42,12 @@ jobs:
           git clone --depth 1 https://github.com/1112eee2/Freed.git /tmp/Freed
           cd /tmp/Freed
 
-          # Enable Clockless TB2-TB5 (max_pieces=5) in freed_uci.c so mobile APK loads verified TB2-TB5 directly
+          # Enable Clockless TB2-TB5 (max_pieces=5) in freed_uci.c; probe TB5 in endgame (<=7 pieces)
+          # and RAM-resident TB2-TB4 in midgame (>=8 pieces) to prevent 280MB flash mmap stalls on mobile
           sed -i 's/tbc_open(s->clockless_tb_dir, 6U,/tbc_open(s->clockless_tb_dir, 5U,/g' native/freed_uci.c
+          sed -i 's/uint32_t max_pieces = tb_set != NULL ? 6U : 0U;/uint32_t max_pieces = tb_set != NULL ? (freed_piece_count(s->state) <= 7 ? 5U : 4U) : 0U;/g' native/freed_uci.c
           grep -q 'tbc_open(s->clockless_tb_dir, 5U,' native/freed_uci.c
+          grep -q 'freed_piece_count(s->state) <= 7 ? 5U : 4U' native/freed_uci.c
 
           mkdir -p /tmp/freed_objs
           COMMON="-O3 -std=c17 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -Inative -fPIE \
