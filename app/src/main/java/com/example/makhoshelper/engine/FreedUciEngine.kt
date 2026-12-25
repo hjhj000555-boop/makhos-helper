@@ -225,10 +225,10 @@ object FreedUciEngine {
                 return false
             }
 
-            // Optimal mobile big.LITTLE threading: 2-4 threads avoids little-core contention & throttling,
-            // and 64 MB Hash prevents Android LMK from killing the background process mid-match.
+            // Optimal mobile big.LITTLE threading: 2 big-core threads prevents little-core tail-latency
+            // stalls in Lazy SMP pool_done_cv & thermal throttling, while 64 MB Hash avoids Android LMK.
             val cores = Runtime.getRuntime().availableProcessors()
-            val threads = (cores / 2).coerceIn(2, 4)
+            val threads = cores.coerceIn(1, 2)
             setOpt(w, "Threads", threads.toString())
             setOpt(w, "Hash", "64")
             if (bookFile != null) {
@@ -247,8 +247,7 @@ object FreedUciEngine {
                 setOpt(w, "Rules", "invincible2")
                 setOpt(w, "ClocklessTbDir", tbInfo.first.absolutePath)
             }
-
-            send(w, "isready")
+                        send(w, "isready")
             var gotReady = false
             var tbVerifiedReady = false
             val t1 = System.currentTimeMillis()
@@ -364,7 +363,8 @@ object FreedUciEngine {
             send(w, "position fen $fen")
             send(w, "go movetime $moveTimeMs")
 
-            // Hard watchdog: send UCI 'stop' if search exceeds budget by >450ms so mobile never freezes
+            // Hard watchdogs: send UCI 'stop' if search exceeds budget by >180ms, and kill a truly hung
+            // subprocess at +1400ms so blocking readLine() can NEVER freeze a turn for 8-12 seconds.
             val finished = AtomicBoolean(false)
             val stopFuture = stopWatchdog.schedule({
                 if (!finished.get()) {
@@ -375,13 +375,20 @@ object FreedUciEngine {
                         }
                     } catch (_: Exception) { }
                 }
-            }, moveTimeMs + 450L, TimeUnit.MILLISECONDS)
+            }, moveTimeMs + 180L, TimeUnit.MILLISECONDS)
+            val killFuture = stopWatchdog.schedule({
+                if (!finished.get()) {
+                    try {
+                        process?.destroy()
+                    } catch (_: Exception) { }
+                }
+            }, moveTimeMs + 1400L, TimeUnit.MILLISECONDS)
 
             var bestMoveToken: String? = null
             var lastScore = 0
             var hasScore = false
             var isForcedWin = false
-            val deadline = System.currentTimeMillis() + moveTimeMs + 2500L
+            val deadline = System.currentTimeMillis() + moveTimeMs + 1500L
             try {
             while (System.currentTimeMillis() < deadline) {
                 val line = r.readLine() ?: break
@@ -437,6 +444,7 @@ object FreedUciEngine {
             } finally {
                 finished.set(true)
                 stopFuture.cancel(false)
+                killFuture.cancel(false)
             }
 
             val tok = bestMoveToken ?: return null
