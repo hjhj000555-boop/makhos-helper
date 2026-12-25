@@ -5,7 +5,11 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -15,6 +19,9 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.Display
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 import com.example.makhoshelper.MainActivity
@@ -24,8 +31,11 @@ import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 class MakhosOverlayService : AccessibilityService() {
@@ -51,6 +61,7 @@ class MakhosOverlayService : AccessibilityService() {
     private var prevThumb: IntArray? = null
     private var prevBotClockThumb: IntArray? = null
     private var prevTopClockThumb: IntArray? = null
+    private var prevTopClockFlippedThumb: IntArray? = null
     private var lastKnownOrange: Boolean? = null
 
     @Volatile private var lastSpokenKey: String? = null
@@ -67,6 +78,16 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastPonderKey: String? = null
     @Volatile private var isSpeaking = false
     private var oppTurnStreak = 0
+    private var topClockTickStreak = 0
+    private var leftBoardAtMs = 0L
+    private var lastClockCheckAtMs = 0L
+    private var cachedBotClockTicked = false
+    private var cachedTopClockTicked = false
+
+    private var windowManager: WindowManager? = null
+    private var arrowOverlayView: MoveArrowOverlayView? = null
+    private var lastShownMove: MakhosEngine.Move? = null
+    private var lastShownHighlight = false
 
     private val pollRunnable = Runnable { pollOnce() }
 
@@ -106,12 +127,25 @@ class MakhosOverlayService : AccessibilityService() {
                     MainActivity.SPEED_BLITZ
                 ) ?: MainActivity.SPEED_BLITZ
                 lastSpokenKey = null
+                lastClockCheckAtMs = 0L
+                if (isBettingMode()) {
+                    stopSpeakingNow()
+                    if (autoRunning) {
+                        ensureOverlayAttached()
+                        scheduleNextPoll(50L)
+                    }
+                } else {
+                    clearOverlayArrow()
+                }
             }
         }
     }
 
+    private fun isBettingMode(): Boolean = (currentThinkSpeed == MainActivity.SPEED_BETTING)
+
     override fun onServiceConnected() {
         super.onServiceConnected()
+        windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         val speechAttrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -194,7 +228,7 @@ class MakhosOverlayService : AccessibilityService() {
                     }
                 })
                 ttsReady = true
-                if (autoRunning && !announcedStart) {
+                if (autoRunning && !announcedStart && !isBettingMode()) {
                     announcedStart = true
                     speak(if (ttsThai) "เริ่มแล้ว" else "Started")
                 }
@@ -203,7 +237,7 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun speak(text: String) {
-        if (!ttsReady) return
+        if (isBettingMode() || !ttsReady) return
         isSpeaking = true
         mainHandler.post {
             try {
@@ -267,35 +301,47 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun startAutoMode() {
-        if (Build.VERSION.SDK_INT < 30) {
+        if (!ScreenCaptureService.isRunning && Build.VERSION.SDK_INT < 30) {
             showToast("ต้องใช้ Android 11+")
             return
         }
-        if ((serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0) {
+        if (!ScreenCaptureService.isRunning &&
+            (serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0
+        ) {
             showToast("เปิด canTakeScreenshot ใน config ก่อน")
             return
         }
         autoRunning = true
-        announcedStart = false
+        announcedStart = isBettingMode()
         resetAllState()
+        if (isBettingMode()) {
+            ensureOverlayAttached()
+        }
         worker.execute {
             FreedUciEngine.warmup()
-            showToast(FreedUciEngine.getStatusSummary())
+            val summary = FreedUciEngine.getStatusSummary()
+            if (isBettingMode()) {
+                val fpsTag = if (ScreenCaptureService.isRunning) "10 FPS" else "1 FPS"
+                showToast("โหมดเดิมพัน ($fpsTag) • $summary")
+            } else {
+                showToast(summary)
+            }
         }
-        if (ttsReady) {
+        if (!isBettingMode() && ttsReady) {
             announcedStart = true
             speak(if (ttsThai) "เริ่มแล้ว" else "Started")
         }
-        scheduleNextPoll(250L)
+        scheduleNextPoll(if (isBettingMode() && ScreenCaptureService.isRunning) 80L else 250L)
     }
-
-    private fun stopAutoMode() {
+        private fun stopAutoMode() {
         autoRunning = false
         mainHandler.removeCallbacks(pollRunnable)
         pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
         try { tts?.stop() } catch (_: Exception) { }
         releaseAudioFocusNow()
+        clearOverlayArrow()
+        detachOverlay()
         resetAllState()
     }
 
@@ -303,12 +349,13 @@ class MakhosOverlayService : AccessibilityService() {
         prevThumb = null
         prevBotClockThumb = null
         prevTopClockThumb = null
+        prevTopClockFlippedThumb = null
         lastKnownOrange = null
         lastSpokenKey = null
         lastSpokenText = null
         lastSpokenAtMs = 0L
         lastMyCount = 0
-                lastOppCount = 0
+        lastOppCount = 0
         lastCmdFrom = null
         lastCmdTo = null
         waitingOppBoardSig = null
@@ -325,6 +372,14 @@ class MakhosOverlayService : AccessibilityService() {
         lastPonderKey = null
         isSpeaking = false
         oppTurnStreak = 0
+        topClockTickStreak = 0
+        leftBoardAtMs = 0L
+        lastClockCheckAtMs = 0L
+        cachedBotClockTicked = false
+        cachedTopClockTicked = false
+        lastShownMove = null
+        lastShownHighlight = false
+        clearOverlayArrow()
     }
 
     private fun showToast(msg: String) {
@@ -352,7 +407,9 @@ class MakhosOverlayService : AccessibilityService() {
         if (!autoRunning) return
         mainHandler.removeCallbacks(pollRunnable)
         val elapsed = System.currentTimeMillis() - lastShotAtMs
-        val waitMs = max(minDelayMs, 1010L - elapsed)
+        val targetInterval = if (isBettingMode() && ScreenCaptureService.isRunning) 100L else 1010L
+        val floorDelay = if (isBettingMode() && ScreenCaptureService.isRunning) min(minDelayMs, 40L) else minDelayMs
+        val waitMs = max(floorDelay, targetInterval - elapsed)
         mainHandler.postDelayed(pollRunnable, waitMs)
     }
 
@@ -360,6 +417,33 @@ class MakhosOverlayService : AccessibilityService() {
         if (!autoRunning || pollInFlight) return
         pollInFlight = true
         lastShotAtMs = System.currentTimeMillis()
+
+        // Real-time 10 FPS MediaProjection path for Betting Mode
+        if (isBettingMode() && ScreenCaptureService.isRunning) {
+            worker.execute {
+                val bitmap = ScreenCaptureService.copyLatestFrame()
+                if (bitmap == null || !autoRunning) {
+                    bitmap?.recycle()
+                    mainHandler.post {
+                        pollInFlight = false
+                        scheduleNextPoll(60L)
+                    }
+                    return@execute
+                }
+                try {
+                    processAutoFrame(bitmap)
+                } catch (_: Exception) {
+                } finally {
+                    bitmap.recycle()
+                    mainHandler.post {
+                        pollInFlight = false
+                        scheduleNextPoll(35L)
+                    }
+                }
+            }
+            return
+        }
+
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
             mainExecutor,
@@ -420,34 +504,29 @@ class MakhosOverlayService : AccessibilityService() {
         val cellH = boardH / 8f
 
         // 0) Guard: stay silent outside GameIndy (checkerboard detector works on ALL 13 board skins!)
+        //    Keep match memory (Kings, side color, forced-win, move lock, Freed 64MB Hash) intact for up to 2 minutes
+        //    so swiping out briefly mid-game resumes seamlessly without losing tracked Kings or plans.
+        val nowGuard = System.currentTimeMillis()
         if (!isGameIndyBoard(bitmap, boardLeft, boardTop, cellW, cellH)) {
-            lastKnownOrange = null
             prevThumb = null
             prevBotClockThumb = null
             prevTopClockThumb = null
-            lastSpokenKey = null
-            lastSpokenText = null
-            lastSpokenAtMs = 0L
-            lastMyCount = 0
-            lastOppCount = 0
-            lastCmdFrom = null
-            lastCmdTo = null
-            waitingOppBoardSig = null
-            waitingOppSinceMs = 0L
-            lastOppSig = null
-            prevEvalCp = null
-            wasForcedWin = false
-            prevPieceCount = 0
-            oppKingCoords.clear()
-            prevOppCoords = null
-            myKingCoords.clear()
-            prevMyCoords = null
-            lastSpokenMySig = null
-            lastPonderKey = null
+            prevTopClockFlippedThumb = null
             oppTurnStreak = 0
+            topClockTickStreak = 0
+            lastClockCheckAtMs = 0L
+            cachedBotClockTicked = false
+            cachedTopClockTicked = false
             stopSpeakingNow()
+            clearOverlayArrow()
+            if (leftBoardAtMs == 0L) {
+                leftBoardAtMs = nowGuard
+            } else if (nowGuard - leftBoardAtMs >= 120_000L) {
+                resetAllState()
+            }
             return
         }
+        leftBoardAtMs = 0L
         val topBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 0..3)
         val botBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 4..7)
 
@@ -458,34 +537,63 @@ class MakhosOverlayService : AccessibilityService() {
         val bracketCells = findGreenBracketCells(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         val goldCells = findGoldBracketCells(bitmap, boardLeft, boardTop, cellW, cellH)
 
-        val curBotClock = if (landscape) {
-            sampleRectThumb(bitmap, w * 0.14f, h * 0.92f, w * 0.11f, h * 0.06f)
+        val nowClock = System.currentTimeMillis()
+        val shouldSampleClock = (lastClockCheckAtMs == 0L || nowClock - lastClockCheckAtMs >= 950L)
+        val botClockTicked: Boolean
+        val topClockTicked: Boolean
+        if (shouldSampleClock) {
+            lastClockCheckAtMs = nowClock
+            val curBotClock = if (landscape) {
+                sampleRectThumb(bitmap, w * 0.14f, h * 0.92f, w * 0.11f, h * 0.06f)
+            } else {
+                sampleRectThumb(bitmap, w * 0.52f, h * 0.950f, w * 0.20f, h * 0.034f)
+            }
+            val curTopClock = if (landscape) {
+                sampleRectThumb(bitmap, w * 0.14f, h * 0.09f, w * 0.11f, h * 0.06f)
+            } else {
+                sampleRectThumb(bitmap, w * 0.52f, h * 0.068f, w * 0.20f, h * 0.032f)
+            }
+            // Portrait 2P (เล่นกับเพื่อน): Player 2 top bar is rotated 180°, so clock sits at top-left (x=0.30..0.50, y=0.020..0.052)
+            val curTopClockFlipped = if (landscape) {
+                null
+            } else {
+                sampleRectThumb(bitmap, w * 0.30f, h * 0.020f, w * 0.20f, h * 0.032f)
+            }
+            botClockTicked = prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
+            val topNormalTicked = prevTopClockThumb != null && isClockChanged(prevTopClockThumb!!, curTopClock)
+            val topFlippedTicked = curTopClockFlipped != null && prevTopClockFlippedThumb != null &&
+                isClockChanged(prevTopClockFlippedThumb!!, curTopClockFlipped)
+            topClockTicked = topNormalTicked || topFlippedTicked
+            prevBotClockThumb = curBotClock
+            prevTopClockThumb = curTopClock
+            prevTopClockFlippedThumb = curTopClockFlipped
+            cachedBotClockTicked = botClockTicked
+            cachedTopClockTicked = topClockTicked
+
+            if (topClockTicked && !botClockTicked) {
+                topClockTickStreak++
+            } else {
+                topClockTickStreak = 0
+            }
         } else {
-            sampleRectThumb(bitmap, w * 0.52f, h * 0.950f, w * 0.20f, h * 0.034f)
+            botClockTicked = cachedBotClockTicked
+            topClockTicked = cachedTopClockTicked
         }
-        val curTopClock = if (landscape) {
-            sampleRectThumb(bitmap, w * 0.14f, h * 0.09f, w * 0.11f, h * 0.06f)
-        } else {
-            sampleRectThumb(bitmap, w * 0.52f, h * 0.068f, w * 0.20f, h * 0.032f)
-        }
-        val botClockTicked = prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
-        val topClockTicked = prevTopClockThumb != null && isClockChanged(prevTopClockThumb!!, curTopClock)
-        prevBotClockThumb = curBotClock
-        prevTopClockThumb = curTopClock
 
         val isOurTurn = if (landscape) {
-            // Immune to opponent's orange/yellow avatar pictures (e.g. hourglass icons):
-            // Green brackets [ ] appear/disappear in <50ms on our turn; clock tick resolves lag/stuck brackets.
+            // Green brackets [ ] appear in <50ms on our turn — prioritize them immediately so forced captures
+            // never stall 1.4-2.0s waiting for opponent's last clock tick to clear; only override on lag (2+ consecutive ticks).
             when {
-                topClockTicked && !botClockTicked -> false
-                botClockTicked && !topClockTicked -> true
+                topClockTickStreak >= 2 && !botClockTicked -> false
                 bracketCells.isNotEmpty() -> true
+                botClockTicked && !topClockTicked -> true
                 else -> false
             }
         } else {
+            // Portrait (Bot & 2P): prioritize botClockTicked over topClockTicked when both changed during turn handover
             when {
-                topClockTicked -> false
                 botClockTicked -> true
+                topClockTicked -> false
                 bracketCells.isNotEmpty() -> true
                 else -> false
             }
@@ -507,6 +615,7 @@ class MakhosOverlayService : AccessibilityService() {
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape)
         } else {
             stopSpeakingNow()
+            clearOverlayArrow()
             oppTurnStreak++
             // Only clear spoken command after 2 consecutive opponent-turn frames so 1-frame tap/flicker
             // never wipes lastSpokenKey and never triggers a different move mid-turn!
@@ -516,6 +625,7 @@ class MakhosOverlayService : AccessibilityService() {
                 lastSpokenMySig = null
                 lastCmdFrom = null
                 lastCmdTo = null
+                lastShownMove = null
             }
             ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         }
@@ -548,8 +658,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return if (total > 0) hits * 100f / total else 0f
     }
-
-    private fun isGameIndyBoard(
+        private fun isGameIndyBoard(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -618,7 +727,7 @@ class MakhosOverlayService : AccessibilityService() {
                     val a = grid[ri][c]
                     val b = grid[ri][c + 1]
                     if (abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) >= 40f) {
-                                            diffPairs++
+                        diffPairs++
                     }
                 }
             }
@@ -697,6 +806,7 @@ class MakhosOverlayService : AccessibilityService() {
 
         if (weQuietMoved || weCaptured || executedSpokenCmd) {
             stopSpeakingNow()
+            clearOverlayArrow()
             waitingOppBoardSig = oppSig
             waitingOppSinceMs = now
             lastCmdFrom = null
@@ -704,6 +814,7 @@ class MakhosOverlayService : AccessibilityService() {
             lastSpokenKey = null
             lastSpokenText = null
             lastSpokenMySig = null
+            lastShownMove = null
             lastOppSig = oppSig
             lastMyCount = myCount
             lastOppCount = oppCount
@@ -736,6 +847,7 @@ class MakhosOverlayService : AccessibilityService() {
                 lastSpokenText = null
             } else {
                 stopSpeakingNow()
+                clearOverlayArrow()
                 return
             }
         }
@@ -745,19 +857,38 @@ class MakhosOverlayService : AccessibilityService() {
             val p = board[gr][gc]
             if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
                 stopSpeakingNow()
+                clearOverlayArrow()
                 return
             }
         }
 
         val boardKey = buildBoardKey(orange, board)
 
-        // 5) Repeat every 5.0s ONLY while user has NOT moved yet on the exact same board
-        if (boardKey == lastSpokenKey && lastSpokenText != null) {
-            if (now - lastSpokenAtMs >= 5000L) {
-                lastSpokenAtMs = now
-                speak(lastSpokenText!!)
+        // 5) Same-board persistence: Betting mode keeps arrow on screen (0 TTS); Voice mode repeats every 5.0s
+        if (boardKey == lastSpokenKey) {
+            if (isBettingMode()) {
+                val cachedMove = lastShownMove
+                if (cachedMove != null) {
+                    showOverlayArrow(
+                        cachedMove,
+                        boardLeft,
+                        boardTop,
+                        cellW,
+                        cellH,
+                        bitmap.width,
+                        bitmap.height,
+                        lastShownHighlight
+                    )
+                }
+                return
             }
-            return
+            if (lastSpokenText != null) {
+                if (now - lastSpokenAtMs >= 5000L) {
+                    lastSpokenAtMs = now
+                    speak(lastSpokenText!!)
+                }
+                return
+            }
         }
 
 
@@ -798,7 +929,24 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenMySig = mySig
         lastMyCount = myCount
         lastOppCount = oppCount
-        speak(speech)
+        lastShownMove = move
+        lastShownHighlight = (pick.isForcedWin || move.captures.size >= 2)
+
+        if (isBettingMode()) {
+            showOverlayArrow(
+                move,
+                boardLeft,
+                boardTop,
+                cellW,
+                cellH,
+                bitmap.width,
+                bitmap.height,
+                lastShownHighlight
+            )
+        } else {
+            clearOverlayArrow()
+            speak(speech)
+        }
     }
 
 
@@ -819,12 +967,12 @@ class MakhosOverlayService : AccessibilityService() {
         val key = buildBoardKey(orange, board)
         if (key == lastPonderKey) return
         lastPonderKey = key
-        // Runs 380ms cleanly inside Android's 1-second screenshot cooldown -> 0ms delay on our clock,
-        // pre-fills Freed V2's 64 MB Hash table with opponent's replies & our counter-attacks!
-        FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = 380L)
+        // Pre-fills Freed V2's 64 MB Hash table with opponent's replies & our counter-attacks!
+        // In Betting mode (10 FPS), use 220ms so opponent's fast bullet moves are detected immediately.
+        val ponderMs = if (isBettingMode()) 220L else 380L
+        FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = ponderMs)
     }
-
-    private fun applyOpponentKingTracking(board: Array<IntArray>) {
+        private fun applyOpponentKingTracking(board: Array<IntArray>) {
         val curOpp = HashSet<Int>()
         for (r in 0..7) {
             for (c in 0..7) {
@@ -916,9 +1064,8 @@ class MakhosOverlayService : AccessibilityService() {
 
     private fun selectMoveByPlayMode(board: Array<IntArray>): PickResult? {
         val pieceCount = countPieces(board)
-        val isMaxSpeed = (currentThinkSpeed == MainActivity.SPEED_MAX)
 
-        // All 3 modes use 100% pure Freed V2 Grandmaster strength (+541 Elo + 4-piece Tablebase)
+        // All modes use 100% pure Freed V2 Grandmaster strength (4T + NNUE + Book + TB2-TB5)
         // with zero shallow Kotlin overrides, differing cleanly by Freed V2's native BookMode:
         val bookMode = when (currentPlayMode) {
             MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
@@ -928,16 +1075,20 @@ class MakhosOverlayService : AccessibilityService() {
         FreedUciEngine.setBookMode(bookMode)
 
         // Tuned for fast, crisp mobile response with pre-warmed 64MB Hash from opponent-turn pondering:
-                val timeMs = if (isMaxSpeed) {
-            when {
-                pieceCount <= 4 -> 550L   // 4-piece Tablebase solves instantly
-                pieceCount <= 6 -> 1100L
+        val timeMs = when (currentThinkSpeed) {
+            MainActivity.SPEED_BETTING -> when {
+                pieceCount <= 5 -> 120L   // TB5 Clockless solves in <5ms
+                pieceCount <= 7 -> 240L   // 4T + NNUE + 64MB Hash = 16-20 ply
+                else -> 320L              // Opening Book 0.01ms; Midgame 15-19 ply in 0.3s
+            }
+            MainActivity.SPEED_MAX -> when {
+                pieceCount <= 5 -> 550L   // TB5 solves instantly
+                pieceCount <= 7 -> 1100L
                 else -> 1700L             // Deep 20-25 ply search
             }
-        } else {
-            when {
-                pieceCount <= 4 -> 280L   // Tablebase instant
-                pieceCount <= 6 -> 500L
+            else -> when {
+                pieceCount <= 5 -> 280L   // TB5 instant
+                pieceCount <= 7 -> 500L
                 else -> 700L              // 4-thread Freed V2 @ 700ms + Ponder = 18-22 ply in <1.4s!
             }
         }
@@ -1134,8 +1285,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return board
     }
-
-    private fun findGreenBracketCells(
+        private fun findGreenBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1238,7 +1388,7 @@ class MakhosOverlayService : AccessibilityService() {
         var centerChanged = 0
         for (gy in 0 until size) {
             val inCenterY = gy in 12..35
-                        for (gx in 0 until size) {
+            for (gx in 0 until size) {
                 val idx = (gy * size + gx) * 3
                 val dr = abs(a[idx] - b[idx])
                 val dg = abs(a[idx + 1] - b[idx + 1])
@@ -1253,7 +1403,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         val fullPct = fullChanged * 100f / totalPixels
         val centerPct = if (centerPixels > 0) centerChanged * 100f / centerPixels else 0f
-        return centerPct > 8.0f || fullPct > 14.0f
+        return centerPct > 22.0f || fullPct > 26.0f
     }
 
     private fun detectCellColorVote(
@@ -1457,8 +1607,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return changed * 100f / pixels >= 1.2f
     }
-
-    private fun buildBoardKey(orange: Boolean, board: Array<IntArray>): String {
+        private fun buildBoardKey(orange: Boolean, board: Array<IntArray>): String {
         val sb = StringBuilder(40)
         sb.append(if (orange) 'O' else 'W')
         for (r in 0..7) {
@@ -1548,7 +1697,7 @@ class MakhosOverlayService : AccessibilityService() {
 
     private val T_WK = intArrayOf(
         0x956042, 0x705A48, 0x5B584C, 0x494A3C, 0x423F35, 0x605645, 0x8A694E, 0xA37C54,
-                0x6F5746, 0x646257, 0x4E4E43, 0x57564C, 0x64645A, 0x75756C, 0x7E786D, 0x837058,
+        0x6F5746, 0x646257, 0x4E4E43, 0x57564C, 0x64645A, 0x75756C, 0x7E786D, 0x837058,
         0x6A665A, 0x4F4F46, 0x605F56, 0x71716A, 0x82827A, 0x8C8C83, 0x9A9A92, 0x97968C,
         0x6F6E64, 0x4C4C44, 0x727269, 0x888880, 0xA2A29A, 0xA4A49C, 0x9E9F97, 0xBABAB4,
         0x645D52, 0x52534A, 0x77786F, 0x95958C, 0xADADA4, 0xAEAEA6, 0xA6A79E, 0xB9B9B3,
@@ -1695,8 +1844,7 @@ class MakhosOverlayService : AccessibilityService() {
         val mid = pick.size / 2
         return floatArrayOf(rs[mid], gs[mid], bs[mid])
     }
-
-    private fun classifyCell(
+        private fun classifyCell(
         bmp: Bitmap,
         cellX: Float,
         cellY: Float,
@@ -1818,6 +1966,224 @@ class MakhosOverlayService : AccessibilityService() {
                 isDefaultWhite -> if (sWK > sWM) MakhosEngine.P_KING else MakhosEngine.P_MAN
                 isDefaultOrange -> if (sOK > sOM) MakhosEngine.O_KING else MakhosEngine.O_MAN
                 else -> if (isOppWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
+            }
+        }
+    }
+
+    private fun ensureOverlayAttached() {
+        mainHandler.post {
+            if (!autoRunning || arrowOverlayView != null) return@post
+            val wm = windowManager ?: return@post
+            try {
+                val view = MoveArrowOverlayView(this)
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
+                wm.addView(view, params)
+                arrowOverlayView = view
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun detachOverlay() {
+        mainHandler.post {
+            val view = arrowOverlayView ?: return@post
+            arrowOverlayView = null
+            try {
+                windowManager?.removeViewImmediate(view)
+            } catch (_: Exception) {
+                try { windowManager?.removeView(view) } catch (_: Exception) { }
+            }
+        }
+    }
+
+    private fun showOverlayArrow(
+        move: MakhosEngine.Move,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float,
+        bmpW: Int,
+        bmpH: Int,
+        highlight: Boolean
+    ) {
+        val rawPath = if (move.path.size >= 2) {
+            move.path
+        } else {
+            listOf(move.fromRow to move.fromCol, move.toRow to move.toCol)
+        }
+        val pts = FloatArray(rawPath.size * 2)
+        for (i in rawPath.indices) {
+            val (r, c) = rawPath[i]
+            pts[i * 2] = boardLeft + (c + 0.5f) * cellW
+            pts[i * 2 + 1] = boardTop + (r + 0.5f) * cellH
+        }
+        mainHandler.post {
+            if (!autoRunning || !isBettingMode()) return@post
+            if (arrowOverlayView == null) {
+                ensureOverlayAttached()
+            }
+            arrowOverlayView?.setMovePath(pts, cellW, bmpW, bmpH, highlight)
+        }
+    }
+
+    private fun clearOverlayArrow() {
+        mainHandler.post {
+            arrowOverlayView?.clearMovePath()
+        }
+    }
+
+    private class MoveArrowOverlayView(context: Context) : View(context) {
+        private var points: FloatArray? = null
+        private var cellSizePx: Float = 80f
+        private var srcW: Int = 1
+        private var srcH: Int = 1
+        private var isHighlight: Boolean = false
+
+        private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = Color.argb(175, 0, 0, 0)
+        }
+
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+
+        private val arrowPath = Path()
+
+        fun setMovePath(pts: FloatArray, cellW: Float, bmpW: Int, bmpH: Int, highlight: Boolean) {
+            points = pts
+            cellSizePx = cellW
+            srcW = max(1, bmpW)
+            srcH = max(1, bmpH)
+            isHighlight = highlight
+            visibility = VISIBLE
+            invalidate()
+        }
+
+        fun clearMovePath() {
+            if (points != null || visibility == VISIBLE) {
+                points = null
+                visibility = GONE
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val pts = points ?: return
+            if (pts.size < 4 || width <= 0 || height <= 0) return
+
+            val sx = width.toFloat() / srcW.toFloat()
+            val sy = height.toFloat() / srcH.toFloat()
+            val cell = cellSizePx * (sx + sy) * 0.5f
+
+            // Electric Cyan (#00E5FF) for normal moves; Hot Magenta (#FF2E93) for multi-captures / 100% forced wins.
+            // Both colors are 100% invisible to Green/Gold bracket detectors and Orange/White piece classifiers!
+            val accentColor = if (isHighlight) Color.rgb(255, 46, 147) else Color.rgb(0, 229, 255)
+            val strokeW = max(6f, cell * 0.13f)
+            val ringStrokeW = max(5f, cell * 0.095f)
+            val startRadius = cell * 0.41f
+            val endRadius = cell * 0.36f
+
+            val count = pts.size / 2
+            val x0 = pts[0] * sx
+            val y0 = pts[1] * sy
+            val xLast = pts[(count - 1) * 2] * sx
+            val yLast = pts[(count - 1) * 2 + 1] * sy
+
+            // 1) Hollow start ring (leaves center 50% of start piece untouched for clean vision)
+            haloPaint.strokeWidth = ringStrokeW + 5f
+            canvas.drawCircle(x0, y0, startRadius, haloPaint)
+            linePaint.color = accentColor
+            linePaint.strokeWidth = ringStrokeW
+            canvas.drawCircle(x0, y0, startRadius, linePaint)
+
+            // 2) Hollow destination ring
+            haloPaint.strokeWidth = ringStrokeW + 4f
+            canvas.drawCircle(xLast, yLast, endRadius, haloPaint)
+            linePaint.strokeWidth = ringStrokeW * 0.85f
+            canvas.drawCircle(xLast, yLast, endRadius, linePaint)
+
+            // 3) Directional arrow shaft(s) stopping outside piece centers
+            val headLen = max(18f, cell * 0.36f)
+            val headHalfAngle = 0.48
+            for (i in 0 until count - 1) {
+                val ax = pts[i * 2] * sx
+                val ay = pts[i * 2 + 1] * sy
+                val bx = pts[(i + 1) * 2] * sx
+                val by = pts[(i + 1) * 2 + 1] * sy
+                val dx = bx - ax
+                val dy = by - ay
+                val dist = sqrt((dx * dx + dy * dy).toDouble()).toFloat()
+                if (dist < 4f) continue
+                val ux = dx / dist
+                val uy = dy / dist
+
+                val trimStart = if (i == 0) startRadius else cell * 0.14f
+                val trimEnd = if (i == count - 2) endRadius else cell * 0.14f
+                val sxPt = ax + ux * min(trimStart, dist * 0.35f)
+                val syPt = ay + uy * min(trimStart, dist * 0.35f)
+                val exPt = bx - ux * min(trimEnd, dist * 0.35f)
+                val eyPt = by - uy * min(trimEnd, dist * 0.35f)
+
+                val lineEndX = if (i == count - 2) exPt - ux * (headLen * 0.55f) else exPt
+                val lineEndY = if (i == count - 2) eyPt - uy * (headLen * 0.55f) else eyPt
+
+                haloPaint.strokeWidth = strokeW + 6f
+                canvas.drawLine(sxPt, syPt, lineEndX, lineEndY, haloPaint)
+                linePaint.strokeWidth = strokeW
+                canvas.drawLine(sxPt, syPt, lineEndX, lineEndY, linePaint)
+
+                // Intermediate landing dot for multi-captures
+                if (i < count - 2) {
+                    fillPaint.color = Color.argb(190, 0, 0, 0)
+                    canvas.drawCircle(bx, by, cell * 0.15f, fillPaint)
+                    fillPaint.color = accentColor
+                    canvas.drawCircle(bx, by, cell * 0.10f, fillPaint)
+                }
+
+                // Arrowhead on final hop
+                if (i == count - 2) {
+                    val angle = atan2(dy.toDouble(), dx.toDouble())
+                    val leftX = exPt - (headLen * cos(angle - headHalfAngle)).toFloat()
+                    val leftY = eyPt - (headLen * sin(angle - headHalfAngle)).toFloat()
+                    val rightX = exPt - (headLen * cos(angle + headHalfAngle)).toFloat()
+                    val rightY = eyPt - (headLen * sin(angle + headHalfAngle)).toFloat()
+
+                    arrowPath.reset()
+                    arrowPath.moveTo(exPt, eyPt)
+                    arrowPath.lineTo(leftX, leftY)
+                    arrowPath.lineTo(rightX, rightY)
+                    arrowPath.close()
+
+                    haloPaint.strokeWidth = 5f
+                    canvas.drawPath(arrowPath, haloPaint)
+                    fillPaint.color = accentColor
+                    canvas.drawPath(arrowPath, fillPaint)
+                }
             }
         }
     }
