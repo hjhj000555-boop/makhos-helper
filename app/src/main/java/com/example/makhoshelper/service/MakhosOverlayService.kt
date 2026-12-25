@@ -292,7 +292,9 @@ class MakhosOverlayService : AccessibilityService() {
         autoRunning = false
         mainHandler.removeCallbacks(pollRunnable)
         pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSpeakRunnable = null
         pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReleaseRunnable = null
         try { tts?.stop() } catch (_: Exception) { }
         releaseAudioFocusNow()
         resetAllState()
@@ -714,7 +716,7 @@ class MakhosOverlayService : AccessibilityService() {
             if (oppMoved || timedOut) {
                 waitingOppBoardSig = null
                 waitingOppSinceMs = 0L
-                lastCmdFrom = null
+                    lastCmdFrom = null
                 lastCmdTo = null
                 lastSpokenKey = null
                 lastSpokenText = null
@@ -743,6 +745,8 @@ class MakhosOverlayService : AccessibilityService() {
             }
             return
         }
+
+
 
         // Instant forced single move (0.01s) when Thai Checkers leaves only 1 legal move
         val forced = findSingleForcedMove(board)
@@ -782,6 +786,7 @@ class MakhosOverlayService : AccessibilityService() {
         lastOppCount = oppCount
         speak(speech)
     }
+
 
     private fun ponderOnOpponentTurn(
         bitmap: Bitmap,
@@ -1337,7 +1342,10 @@ class MakhosOverlayService : AccessibilityService() {
         if (validVotes > 0 && abs(orangeSum - whiteSum) >= 0.05f * validVotes) {
             return orangeSum >= whiteSum
         }
-        return lastKnownOrange ?: detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
+        // 3) Board-based color proof (works in Portrait Bot mode where there are NO green brackets!)
+        val boardGuess = detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
+        if (boardGuess != null) return boardGuess
+        return lastKnownOrange ?: true
     }
 
     private fun detectPlayerOrangeFromBoard(
@@ -1346,21 +1354,38 @@ class MakhosOverlayService : AccessibilityService() {
         boardTop: Float,
         cellW: Float,
         cellH: Float
-    ): Boolean {
-        var botOrange = 0f
-        var botWhite = 0f
+    ): Boolean? {
+        // Primary: inner-72% color proof on bottom rows (5..7) AND inverse check on top rows (0..2)
+        var botOrangeVotes = 0
+        var botWhiteVotes = 0
         for (r in 5..7) {
             for (c in 0..7) {
                 if ((r + c) % 2 != 1) continue
-                val patch = samplePatch8x8(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
-                val o = max(nccRgb(patch, T_OM), nccRgb(patch, T_OK))
-                val w = max(nccRgb(patch, T_WM), nccRgb(patch, T_WK))
-                if (max(o, w) >= 0.55f) {
-                    if (o >= w) botOrange += o else botWhite += w
+                when (detectCellColorVote(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)) {
+                    1 -> botOrangeVotes++
+                    -1 -> botWhiteVotes++
                 }
             }
         }
-        return botOrange >= botWhite
+        if (botOrangeVotes != botWhiteVotes) {
+            return botOrangeVotes > botWhiteVotes
+        }
+        // Fallback: check top rows (0..2) — opponent's color is opposite of ours
+        var topOrangeVotes = 0
+        var topWhiteVotes = 0
+        for (r in 0..2) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                when (detectCellColorVote(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)) {
+                    1 -> topOrangeVotes++
+                    -1 -> topWhiteVotes++
+                }
+            }
+        }
+        if (topOrangeVotes != topWhiteVotes) {
+            return topWhiteVotes > topOrangeVotes
+        }
+        return null
     }
 
     private fun sampleRectThumb(
@@ -1474,7 +1499,7 @@ class MakhosOverlayService : AccessibilityService() {
         0xB57746, 0xA28B70, 0xC48755, 0xAD8F6E, 0x8F9C8E, 0xB39D80, 0xC4895D, 0xAB6639,
         0xC37A43, 0xA97B54, 0xCB834A, 0xAF8F6D, 0x759A9A, 0x779B9C, 0x9A9989, 0xAD6C46,
         0xB36D39, 0xAB6737, 0xCF854B, 0xC28B5F, 0x9A8871, 0x69878A, 0x648B93, 0x947361,
-        0x8B5630, 0x925429, 0xC98048, 0xD09866, 0xBE845A, 0x9F7E64, 0x7E7A73, 0xA4694F,
+                0x8B5630, 0x925429, 0xC98048, 0xD09866, 0xBE845A, 0x9F7E64, 0x7E7A73, 0xA4694F,
         0x7C4E33, 0x6A4026, 0xA65E2F, 0xCC8756, 0xC9885A, 0xBD6E45, 0xAD6241, 0xA25231,
         0x8A5737, 0x75472E, 0x784324, 0x9B552E, 0xAF5F38, 0xAB522D, 0x984C29, 0x88492C
     )
@@ -1494,7 +1519,7 @@ class MakhosOverlayService : AccessibilityService() {
         0x956042, 0x705A48, 0x5B584C, 0x494A3C, 0x423F35, 0x605645, 0x8A694E, 0xA37C54,
         0x6F5746, 0x646257, 0x4E4E43, 0x57564C, 0x64645A, 0x75756C, 0x7E786D, 0x837058,
         0x6A665A, 0x4F4F46, 0x605F56, 0x71716A, 0x82827A, 0x8C8C83, 0x9A9A92, 0x97968C,
-                0x6F6E64, 0x4C4C44, 0x727269, 0x888880, 0xA2A29A, 0xA4A49C, 0x9E9F97, 0xBABAB4,
+        0x6F6E64, 0x4C4C44, 0x727269, 0x888880, 0xA2A29A, 0xA4A49C, 0x9E9F97, 0xBABAB4,
         0x645D52, 0x52534A, 0x77786F, 0x95958C, 0xADADA4, 0xAEAEA6, 0xA6A79E, 0xB9B9B3,
         0x5E4433, 0x464236, 0x6B6C63, 0x94968E, 0xACACA5, 0xAFAFA8, 0xACADA4, 0x9F9B90,
         0x814D33, 0x503424, 0x443A30, 0x76746C, 0x999790, 0xA29E98, 0x90867C, 0x725745,
