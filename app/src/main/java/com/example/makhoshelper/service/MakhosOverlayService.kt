@@ -1519,10 +1519,10 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun isOverlayArrowPixel(r: Int, g: Int, bl: Int): Boolean {
-        // Electric Cyan (#00E5FF) & anti-aliased edge
-        val isCyan = r < 70 && g > 175 && bl > 195 && (bl - r) > 130 && (g - r) > 110
-        // Hot Magenta (#FF2E93) & anti-aliased edge
-        val isMagenta = r > 195 && g < 105 && bl > 95 && bl < 195 && (r - g) > 110
+        // Electric Cyan (#00E5FF) & anti-aliased fringe over white/wood pixels
+        val isCyan = r < 120 && g > 170 && bl > 185 && (bl - r) > 75 && (g - r) > 60
+        // Hot Magenta (#FF2E93) & anti-aliased fringe
+        val isMagenta = r > 155 && g < 125 && bl > 85 && bl < 210 && (r - g) > 65
         return isCyan || isMagenta
     }
 
@@ -1558,7 +1558,7 @@ class MakhosOverlayService : AccessibilityService() {
                 val bl = Color.blue(p)
                 val mx = max(r, max(g, bl))
                 val mn = min(r, min(g, bl))
-                val isSmokeOrSpark = mx < 45 || (r > 210 && g > 190 && bl < 80) || isOverlayArrowPixel(r, g, bl)
+                val isSmokeOrSpark = (r > 210 && g > 190 && bl < 80) || isOverlayArrowPixel(r, g, bl)
                 if (!isSmokeOrSpark) {
                     val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
                     if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
@@ -1583,7 +1583,7 @@ class MakhosOverlayService : AccessibilityService() {
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
         return when {
             orangePct >= 12.0f && tealPct >= 3.0f && whitePct < 10.0f -> 1
-            whitePct >= 3.5f && tealPct < 2.0f && centerSatAvg < 28.0 -> -1
+            whitePct >= 3.5f && (tealPct < 2.0f || orangePct < 4.0f) && centerSatAvg < 28.0 -> -1
             else -> 0
         }
     }
@@ -2006,8 +2006,8 @@ class MakhosOverlayService : AccessibilityService() {
                 val mx = max(r, max(g, bl))
                 val mn = min(r, min(g, bl))
 
-                // Treat capture explosion black smoke & bright yellow sparks like air
-                val isSmokeOrSpark = mx < 45 || (r > 210 && g > 190 && bl < 80) || isOverlayArrowPixel(r, g, bl)
+                // Treat bright yellow sparks & our own cyan/magenta arrow like air (keep dark pixels for black cap skins!)
+                val isSmokeOrSpark = (r > 210 && g > 190 && bl < 80) || isOverlayArrowPixel(r, g, bl)
                 if (!isSmokeOrSpark) {
                     val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
 
@@ -2071,8 +2071,8 @@ class MakhosOverlayService : AccessibilityService() {
 
         val isDefaultOrange = orangePct >= 12.0f && whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
         // White piece detection immune to <10s red low-time warning flash via NCC template matching
-        val isDefaultWhite = (whitePct >= 3.5f && tealPct < 2.0f && centerSatAvg < 28.0) ||
-            (maxW >= 0.72f && maxW > maxO + 0.03f && tealPct < 2.0f)
+        val isDefaultWhite = (whitePct >= 3.5f && (tealPct < 2.0f || orangePct < 4.0f) && centerSatAvg < 28.0) ||
+            (maxW >= 0.72f && maxW > maxO + 0.03f && (tealPct < 2.0f || orangePct < 4.0f))
         val isOrangeKing = sOK >= 0.72f && sOK > sOM + 0.14f
         val isWhiteKing = sWK >= 0.72f && sWK > sWM + 0.14f
 
@@ -2088,8 +2088,8 @@ class MakhosOverlayService : AccessibilityService() {
                 else -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
             }
         }
-        }
-            private fun ensureOverlayAttached() {
+    }
+        private fun ensureOverlayAttached() {
         mainHandler.post {
             if (!autoRunning || arrowOverlayView != null) return@post
             val wm = windowManager ?: return@post
@@ -2225,7 +2225,7 @@ class MakhosOverlayService : AccessibilityService() {
             val accentColor = if (isHighlight) Color.rgb(255, 46, 147) else Color.rgb(0, 229, 255)
             val strokeW = max(6f, cell * 0.13f)
             val ringStrokeW = max(5f, cell * 0.095f)
-            val startRadius = cell * 0.43f
+            val startRadius = cell * 0.45f
             val endRadius = cell * 0.39f
 
             val count = pts.size / 2
