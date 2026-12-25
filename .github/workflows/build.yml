@@ -23,7 +23,7 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Clone Freed, patch TB4 support, and build arm64-v8a NNUE binary
+      - name: Clone Freed, patch TB5 support, and build arm64-v8a NNUE binary
         run: |
           set -e
           NDK="${ANDROID_NDK_LATEST_HOME:-}"
@@ -42,9 +42,9 @@ jobs:
           git clone --depth 1 https://github.com/1112eee2/Freed.git /tmp/Freed
           cd /tmp/Freed
 
-          # Enable Clockless TB2-TB4 (max_pieces=4) in freed_uci.c so mobile APK loads verified TB2-TB4 directly
-          sed -i 's/tbc_open(s->clockless_tb_dir, 6U,/tbc_open(s->clockless_tb_dir, 4U,/g' native/freed_uci.c
-          grep -q 'tbc_open(s->clockless_tb_dir, 4U,' native/freed_uci.c
+          # Enable Clockless TB2-TB5 (max_pieces=5) in freed_uci.c so mobile APK loads verified TB2-TB5 directly
+          sed -i 's/tbc_open(s->clockless_tb_dir, 6U,/tbc_open(s->clockless_tb_dir, 5U,/g' native/freed_uci.c
+          grep -q 'tbc_open(s->clockless_tb_dir, 5U,' native/freed_uci.c
 
           mkdir -p /tmp/freed_objs
           COMMON="-O3 -std=c17 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -Inative -fPIE \
@@ -92,44 +92,45 @@ jobs:
           mkdir -p "$OUT"
           "$CC" -fPIE -pie /tmp/freed_objs/*.o -o "$OUT/libfreed.so" -lm -ldl
 
-      - name: Generate verified Clockless TB2-TB4 & bundle Book + TB4 (AAPT2-safe .dat)
+      - name: Generate verified Clockless TB2-TB5 & bundle Book + TB5 (AAPT2-safe .dat)
         run: |
           set -e
-          mkdir -p app/src/main/assets /tmp/tb4
+          mkdir -p app/src/main/assets /tmp/tb5
+          rm -f app/src/main/assets/freed_tb4.dat app/src/main/assets/freed_tb5.dat
 
           # 1) Official Freed V2 DOE Opening Book (saved as .dat so AAPT2 never strips .gz)
           curl -fL "https://github.com/1112eee2/Freed/releases/download/v2.0.0/Freed-v2.0.0-doe-opening-book.mkbook.gz" \
             -o app/src/main/assets/freed_book.dat
           test -s app/src/main/assets/freed_book.dat
 
-          # 2) Build & verify exact Clockless Endgame Tablebases (2..4 pieces) directly from Freed V2 source
+          # 2) Build & verify exact Clockless Endgame Tablebases (2..5 pieces) directly from Freed V2 source
           # Patch MSVC-only __cpuidex in makhos_tb4.c for Linux GCC portability
           sed -i 's/__cpuidex(registers, 7, 0);/registers[1] = __builtin_cpu_supports("bmi2") ? (1 << 8) : 0;/' \
             /tmp/Freed/native/makhos_tb4.c
           gcc -O3 -std=c17 -D_GNU_SOURCE -fopenmp -I/tmp/Freed/native \
             /tmp/Freed/native/makhos_tb_clockless.c -o /tmp/makhos_tb_clockless -lm -lpthread
           THREADS=$(nproc)
-          /tmp/makhos_tb_clockless build /tmp/tb4 4 "$THREADS"
-          /tmp/makhos_tb_clockless verify /tmp/tb4 2 4 "$THREADS"
+          /tmp/makhos_tb_clockless build /tmp/tb5 5 "$THREADS"
+          /tmp/makhos_tb_clockless verify /tmp/tb5 2 5 "$THREADS"
 
-          # Pack all tbc_*.bin into AAPT2-safe freed_tb4.dat (deflate-compressed zip)
+          # Pack all tbc_*.bin into AAPT2-safe freed_tb5.dat (deflate-compressed zip)
           python3 - << 'PYEOF'
           import glob, os, zipfile
-          files = sorted(glob.glob("/tmp/tb4/tbc_*.bin"))
-          assert len(files) >= 10, f"Expected TB2-TB4 files, got {len(files)}"
+          files = sorted(glob.glob("/tmp/tb5/tbc_*.bin"))
+          assert len(files) >= 35, f"Expected TB2-TB5 files, got {len(files)}"
           raw_total = sum(os.path.getsize(f) for f in files)
-          out_path = "app/src/main/assets/freed_tb4.dat"
-          with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+          out_path = "app/src/main/assets/freed_tb5.dat"
+          with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
               for f in files:
                   zf.write(f, os.path.basename(f))
           packed = os.path.getsize(out_path)
-          print(f"Packed {len(files)} TB2-TB4 tables: raw={raw_total/1024/1024:.2f} MB -> zip={packed/1024/1024:.2f} MB")
+          print(f"Packed {len(files)} TB2-TB5 tables: raw={raw_total/1024/1024:.2f} MB -> zip={packed/1024/1024:.2f} MB")
           PYEOF
-          test -s app/src/main/assets/freed_tb4.dat
+          test -s app/src/main/assets/freed_tb5.dat
           ls -lh app/src/main/assets/ app/src/main/jniLibs/arm64-v8a/
 
       - name: Build Debug APK
-        run: gradle assembleDebug
+        run: gradle assembleDebug -Dorg.gradle.jvmargs=-Xmx3g
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
