@@ -92,6 +92,12 @@ object MakhosEngine {
     private var rootDepth = 0
     private var rootAhead = false
     private var rootBehind = false
+    private val cancelGen = java.util.concurrent.atomic.AtomicInteger(0)
+    private var runningGen = 0
+
+    fun cancel() {
+        cancelGen.incrementAndGet()
+    }
 
     private object Timeout : RuntimeException()
 
@@ -125,7 +131,8 @@ object MakhosEngine {
         }
     }
 
-    // Captured pieces stay on the board as blockers until the whole move ends.
+    // Thai Checkers rule: captured pieces are removed immediately during a multi-jump
+    // (matches Freed V2 movegen_ref.c), so a king may pass through or land on vacated squares.
     private fun jumps(
         ply: Int, from: Int, s: Int, king: Boolean,
         opp: Int, occ: Int, cap: Int, len: Int
@@ -135,14 +142,15 @@ object MakhosEngine {
         for (d in 0..last) {
             var n = NEXT[s * 4 + d]
             if (king) while (n >= 0 && (occ and (1 shl n)) == 0) n = NEXT[n * 4 + d]
-            if (n < 0 || (opp and (1 shl n)) == 0 || (cap and (1 shl n)) != 0) continue
+            if (n < 0 || (opp and (1 shl n)) == 0) continue
             val l = NEXT[n * 4 + d]
             if (l < 0 || (occ and (1 shl l)) != 0) continue
             found = true
-            val c = cap or (1 shl n)
+            val bitN = 1 shl n
+            val c = cap or bitN
             if (ply == 0 && len < 16) curPath[len] = l
             if (!king && l < 4) add(ply, from, l, c, len + 1) // promotion ends the move
-            else jumps(ply, from, l, king, opp, occ, c, len + 1)
+            else jumps(ply, from, l, king, opp and bitN.inv(), occ and bitN.inv(), c, len + 1)
         }
         if (!found && cap != 0) add(ply, from, s, cap, len)
     }
@@ -311,8 +319,7 @@ object MakhosEngine {
             }
         }
     }
-
-    /** Selection sort step: returns the original index of the next best move. */
+        /** Selection sort step: returns the original index of the next best move. */
     private fun pick(ply: Int): Int {
         val base = ply * MAXM
         var best = 0
@@ -368,11 +375,11 @@ object MakhosEngine {
         return false
     }
 
-        private fun search(
+    private fun search(
         mm: Int, mk: Int, om: Int, ok: Int, depth: Int,
         alpha0: Int, beta0: Int, ply: Int
     ): Int {
-        if ((++nodes and 2047) == 0 && System.currentTimeMillis() > deadline) throw Timeout
+        if ((++nodes and 2047) == 0 && (runningGen != cancelGen.get() || System.currentTimeMillis() > deadline)) throw Timeout
         if ((mm or mk) == 0) return -WIN + ply
         if (ply >= MAXPLY - 1) return evaluate(mm, mk, om, ok)
 
@@ -499,8 +506,22 @@ object MakhosEngine {
         return n
     }
 
-        @Synchronized
-    fun findBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, depth: Int = MAX_DEPTH): Move? {
+    fun findBestMove(
+        board: Array<IntArray>,
+        isPlayerTurn: Boolean = true,
+        depth: Int = MAX_DEPTH,
+        moveTimeMs: Long = 1200L
+    ): Move? {
+        val gen = cancelGen.incrementAndGet()
+        val snap = Array(8) { board[it].copyOf() }
+        return synchronized(this) {
+            runningGen = gen
+            if (gen != cancelGen.get()) null
+            else searchRoot(snap, isPlayerTurn, depth, moveTimeMs)
+        }
+    }
+
+    private fun searchRoot(board: Array<IntArray>, isPlayerTurn: Boolean, depth: Int, moveTimeMs: Long): Move? {
         var pm = 0
         var pk = 0
         var em = 0
@@ -538,8 +559,8 @@ object MakhosEngine {
         line[0] = rootHash
 
         val start = System.currentTimeMillis()
-        val soft = if (fixedTimeMs > 0) fixedTimeMs * 6 / 10 else if (count <= 10) 7000L else 6500L
-        val hard = if (fixedTimeMs > 0) fixedTimeMs else 8500L
+        val hard = if (fixedTimeMs > 0) fixedTimeMs else moveTimeMs.coerceAtLeast(100L)
+        val soft = hard * 6 / 10
         deadline = start + hard
         nodes = 0
         age = (age + 1) and 127
@@ -603,18 +624,12 @@ object MakhosEngine {
             // keep the best move found so far
         }
 
-        // Record this position and the one we leave for the opponent
-        val m = mv[bestI]
+        if (runningGen != cancelGen.get()) return null
+
+        // Record only the real observed root position (never a hypothetical move that wasn't played yet)
         val c = cp[bestI]
-        val from = m and 31
-        val to = m shr 5
-        if ((mk and (1 shl from)) != 0 && c == 0) {
-            val nk = (mk and (1 shl from).inv()) or (1 shl to)
+        if ((mk or ok) != 0) {
             nOwn = remember(histOwn, nOwn, rootHash)
-            nOpp = remember(
-                histOpp, nOpp,
-                hash(Integer.reverse(om), Integer.reverse(ok), Integer.reverse(mm), Integer.reverse(nk))
-            )
         }
 
         fun real(s: Int): Pair<Int, Int> {
