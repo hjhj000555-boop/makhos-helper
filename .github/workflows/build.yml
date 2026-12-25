@@ -107,9 +107,8 @@ jobs:
 
           def download(url, dest):
               print(f"Downloading {url} -> {dest}")
-              # Never attach GitHub Bearer token to public release asset CDN redirects
               req = urllib.request.Request(url, headers=pub_headers)
-              with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
+              with urllib.request.urlopen(req, timeout=180) as resp, open(dest, "wb") as f:
                   shutil.copyfileobj(resp, f)
               size = dest.stat().st_size
               print(f"  Saved {dest} ({size:,} bytes)")
@@ -117,7 +116,7 @@ jobs:
                   dest.unlink(missing_ok=True)
                   raise RuntimeError(f"Empty download: {url}")
 
-          # 1) Check cloned /tmp/Freed repo first for any bundled .nnue or .mkbook.gz
+          # 1) Check cloned /tmp/Freed repo first for any bundled .nnue, .mkbook.gz, or tb4 .bin
           for root_file in Path("/tmp/Freed").rglob("*"):
               if not root_file.is_file():
                   continue
@@ -128,8 +127,11 @@ jobs:
               elif low.endswith(".mkbook.gz") and not (assets_dir / "freed_book.mkbook.gz").exists():
                   shutil.copy2(root_file, assets_dir / "freed_book.mkbook.gz")
                   print(f"Copied Book from repo: {root_file}")
+              elif "tb4" in low and low.endswith(".bin") and not (assets_dir / "tb4_np80.compact.bin").exists():
+                  shutil.copy2(root_file, assets_dir / "tb4_np80.compact.bin")
+                  print(f"Copied TB4 from repo: {root_file}")
 
-          # 2) Query GitHub Releases API (with automatic public fallback if token lacks scope)
+          # 2) Query GitHub Releases API (with automatic public fallback)
           releases = []
           api_url = "https://api.github.com/repos/1112eee2/Freed/releases?per_page=20"
           for hdrs in (api_headers, pub_headers):
@@ -144,7 +146,8 @@ jobs:
           book_url = None
           tb4_url = None
           nnue_url = None
-          zip_urls = []
+          playnow_zips = []
+          other_zips = []
 
           for rel in releases:
               tag = rel.get("tag_name", "")
@@ -159,16 +162,14 @@ jobs:
                       tb4_url = url
                   if nnue_url is None and low.endswith(".nnue"):
                       nnue_url = url
-                  if low.endswith(".zip") and ("universal" in low or "freed" in low):
-                      zip_urls.append((name, url))
+                  if low.endswith(".zip"):
+                      if "playnow" in low:
+                          playnow_zips.append((name, url))
+                      elif "universal" in low or "windows" in low:
+                          other_zips.append((name, url))
 
-          # Direct URL fallbacks in case API rate limit or empty list occurs
           if book_url is None:
               book_url = "https://github.com/1112eee2/Freed/releases/download/v2.0.0/Freed-v2.0.0-doe-opening-book.mkbook.gz"
-          if tb4_url is None:
-              tb4_url = "https://github.com/1112eee2/Freed/releases/download/v1.0.0/tb4_np80.compact.bin"
-          if not zip_urls:
-              zip_urls.append(("Freed-v2.0.0-win-x64-universal.zip", "https://github.com/1112eee2/Freed/releases/download/v2.0.0/Freed-v2.0.0-win-x64-universal.zip"))
 
           for label, url, dest in (
               ("Book", book_url, assets_dir / "freed_book.mkbook.gz"),
@@ -181,16 +182,26 @@ jobs:
                   except Exception as exc:
                       print(f"{label} download skipped ({url}): {exc}")
 
-          # 3) If NNUE or Book is inside a release zip, extract it automatically
-          if not (assets_dir / "freed.nnue").exists() or not (assets_dir / "freed_book.mkbook.gz").exists():
-              for zname, zurl in zip_urls[:3]:
+          # 3) Inspect PlayNow & Windows release zips for TB4 (.bin), NNUE (.nnue), or Book (.mkbook.gz)
+          zip_candidates = playnow_zips + other_zips
+          if not (assets_dir / "tb4_np80.compact.bin").exists() or not (assets_dir / "freed_book.mkbook.gz").exists():
+              for zname, zurl in zip_candidates[:3]:
                   zpath = tmp_dir / zname
                   try:
                       download(zurl, zpath)
                       with zipfile.ZipFile(zpath, "r") as zf:
-                          for member in zf.namelist():
+                          for info in zf.infolist():
+                              member = info.filename
                               mlow = member.lower()
-                              if mlow.endswith(".nnue") and not (assets_dir / "freed.nnue").exists():
+                              if info.is_dir():
+                                  continue
+                              if mlow.endswith(".bin") or mlow.endswith(".nnue") or mlow.endswith(".mkbook.gz"):
+                                  print(f"  Zip entry in {zname}: {member} ({info.file_size:,} bytes)")
+                              if ("tb4" in mlow or "tb_" in mlow or "/tb" in mlow) and mlow.endswith(".bin") and not (assets_dir / "tb4_np80.compact.bin").exists():
+                                  with zf.open(member) as src, open(assets_dir / "tb4_np80.compact.bin", "wb") as dst:
+                                      shutil.copyfileobj(src, dst)
+                                  print(f"Extracted TB4 from {zname}: {member} -> tb4_np80.compact.bin")
+                              elif mlow.endswith(".nnue") and not (assets_dir / "freed.nnue").exists():
                                   with zf.open(member) as src, open(assets_dir / "freed.nnue", "wb") as dst:
                                       shutil.copyfileobj(src, dst)
                                   print(f"Extracted NNUE from {zname}: {member}")
