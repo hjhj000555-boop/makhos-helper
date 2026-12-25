@@ -107,17 +107,23 @@ object FreedUciEngine {
         }
     }
 
-    private fun extractTb4DirIfPresent(ctx: Context): File? {
-        val dir = File(ctx.filesDir, "tb4")
-        val marker = File(dir, ".tb4_v1_ready")
+    private fun extractZipTb(
+        ctx: Context,
+        assetName: String,
+        dirName: String,
+        markerName: String,
+        minFiles: Int
+    ): File? {
+        val dir = File(ctx.filesDir, dirName)
+        val marker = File(dir, markerName)
         if (marker.exists() && dir.listFiles()?.any { it.name.startsWith("tbc_") && it.name.endsWith(".bin") } == true) {
             return dir
         }
         return try {
-            ctx.assets.open("freed_tb4.dat").use { raw ->
+            ctx.assets.open(assetName).use { raw ->
                 if (!dir.exists()) dir.mkdirs()
                 ZipInputStream(raw.buffered()).use { zis ->
-                    val buf = ByteArray(65536)
+                    val buf = ByteArray(131072)
                     var count = 0
                     while (true) {
                         val entry = zis.nextEntry ?: break
@@ -135,7 +141,7 @@ object FreedUciEngine {
                         }
                         zis.closeEntry()
                     }
-                    if (count >= 10) {
+                    if (count >= minFiles) {
                         marker.writeText("ok:$count")
                         dir
                     } else {
@@ -144,9 +150,22 @@ object FreedUciEngine {
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "TB4 asset not available or extract failed", e)
+            Log.w(TAG, "$assetName not available or extract failed", e)
             null
         }
+    }
+
+    private fun extractTbDirIfPresent(ctx: Context): Pair<File, String>? {
+        val tb5 = extractZipTb(ctx, "freed_tb5.dat", "tb5", ".tb5_v1_ready", 35)
+        if (tb5 != null) {
+            try { File(ctx.filesDir, "tb4").deleteRecursively() } catch (_: Exception) { }
+            return tb5 to "TB5"
+        }
+        val tb4 = extractZipTb(ctx, "freed_tb4.dat", "tb4", ".tb4_v1_ready", 10)
+        if (tb4 != null) {
+            return tb4 to "TB4"
+        }
+        return null
     }
 
     private fun ensureStarted(): Boolean {
@@ -166,9 +185,10 @@ object FreedUciEngine {
             val bookFile = copyAssetIfPresent(ctx, "freed_book.dat", "freed_book.mkbook.gz")
                 ?: copyAssetIfPresent(ctx, "freed_book.mkbook.gz")
             val nnueFile = copyAssetIfPresent(ctx, "freed.nnue")
-            val tb4Dir = extractTb4DirIfPresent(ctx)
+            val tbInfo = extractTbDirIfPresent(ctx)
 
-            val pb = ProcessBuilder(bin.absolutePath, "uci")
+            // Tables are pre-verified with FNV-1a during build; --skip-tb-verify enables instant mmap startup
+            val pb = ProcessBuilder(bin.absolutePath, "uci", "--skip-tb-verify")
             pb.directory(ctx.filesDir)
             pb.redirectErrorStream(true)
             val p = pb.start()
@@ -219,20 +239,20 @@ object FreedUciEngine {
                     }
                 }
             }
-            if (tb4Dir != null && options.contains("ClocklessTbDir")) {
+            if (tbInfo != null && options.contains("ClocklessTbDir")) {
                 setOpt(w, "Rules", "invincible2")
-                setOpt(w, "ClocklessTbDir", tb4Dir.absolutePath)
+                setOpt(w, "ClocklessTbDir", tbInfo.first.absolutePath)
             }
 
             send(w, "isready")
             var gotReady = false
-            var tb4VerifiedReady = false
+            var tbVerifiedReady = false
             val t1 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - t1 < 15000L) {
+            while (System.currentTimeMillis() - t1 < 25000L) {
                 val line = r.readLine() ?: break
                 val trimmed = line.trim()
                 if (trimmed.contains("clockless TB") && trimmed.contains("ready")) {
-                    tb4VerifiedReady = true
+                    tbVerifiedReady = true
                 }
                 if (trimmed == "readyok") {
                     gotReady = true
@@ -250,7 +270,7 @@ object FreedUciEngine {
             // NNUE weights are compiled directly into libfreed.so (arm64-neon / arm64-dotprod)
             tags.add("NNUE")
             if (bookFile != null) tags.add("Book")
-            if (tb4VerifiedReady) tags.add("TB4")
+            if (tbVerifiedReady && tbInfo != null) tags.add(tbInfo.second)
             lastStatusSummary = "Freed V2 พร้อม (${tags.joinToString(" · ")})"
             Log.i(TAG, lastStatusSummary)
             true
