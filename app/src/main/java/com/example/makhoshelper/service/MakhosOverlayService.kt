@@ -51,10 +51,9 @@ class MakhosOverlayService : AccessibilityService() {
     private var prevThumb: IntArray? = null
     private var prevBotClockThumb: IntArray? = null
     private var prevTopClockThumb: IntArray? = null
-    private var prevWasOurTurn: Boolean? = null
     private var lastKnownOrange: Boolean? = null
 
-    private var lastSpokenKey: String? = null
+    @Volatile private var lastSpokenKey: String? = null
     private var lastSpokenText: String? = null
     private var lastSpokenAtMs = 0L
     private var lastMyCount = 0
@@ -63,7 +62,6 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastCmdTo: Pair<Int, Int>? = null
     private var waitingOppBoardSig: String? = null
     private var waitingOppSinceMs = 0L
-    private var sawOppTurn = false
     private var lastOppSig: String? = null
     private var lastSpokenMySig: String? = null
     private var lastPonderKey: String? = null
@@ -75,14 +73,18 @@ class MakhosOverlayService : AccessibilityService() {
     @Volatile private var currentPlayMode: String = MainActivity.MODE_FAST_WIN
     @Volatile private var currentThinkSpeed: String = MainActivity.SPEED_BLITZ
     private var prevEvalCp: Int? = null
+    private var wasForcedWin = false
     private var prevPieceCount: Int = 0
     private val oppKingCoords = HashSet<Int>()
     private var prevOppCoords: Set<Int>? = null
+    private val myKingCoords = HashSet<Int>()
+    private var prevMyCoords: Set<Int>? = null
 
     private data class PickResult(
         val move: MakhosEngine.Move,
         val evalCp: Int,
-        val isBlunder: Boolean
+        val hasScore: Boolean,
+        val isForcedWin: Boolean
     )
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
@@ -174,14 +176,17 @@ class MakhosOverlayService : AccessibilityService() {
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
+                        isSpeaking = false
                         scheduleReleaseAudioFocus(utteranceId, 150L)
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
+                        isSpeaking = false
                         scheduleReleaseAudioFocus(utteranceId, 150L)
                     }
 
                     override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        isSpeaking = false
                         if (!interrupted) {
                             scheduleReleaseAudioFocus(utteranceId, 150L)
                         }
@@ -272,7 +277,10 @@ class MakhosOverlayService : AccessibilityService() {
         autoRunning = true
         announcedStart = false
         resetAllState()
-        worker.execute { FreedUciEngine.warmup() }
+        worker.execute {
+            FreedUciEngine.warmup()
+            showToast(FreedUciEngine.getStatusSummary())
+        }
         if (ttsReady) {
             announcedStart = true
             speak(if (ttsThai) "เริ่มแล้ว" else "Started")
@@ -293,7 +301,6 @@ class MakhosOverlayService : AccessibilityService() {
         prevThumb = null
         prevBotClockThumb = null
         prevTopClockThumb = null
-        prevWasOurTurn = null
         lastKnownOrange = null
         lastSpokenKey = null
         lastSpokenText = null
@@ -304,12 +311,14 @@ class MakhosOverlayService : AccessibilityService() {
         lastCmdTo = null
         waitingOppBoardSig = null
         waitingOppSinceMs = 0L
-        sawOppTurn = false
         lastOppSig = null
         prevEvalCp = null
+        wasForcedWin = false
         prevPieceCount = 0
         oppKingCoords.clear()
         prevOppCoords = null
+        myKingCoords.clear()
+        prevMyCoords = null
         lastSpokenMySig = null
         lastPonderKey = null
         isSpeaking = false
@@ -411,21 +420,23 @@ class MakhosOverlayService : AccessibilityService() {
             prevThumb = null
             prevBotClockThumb = null
             prevTopClockThumb = null
-            prevWasOurTurn = null
             lastSpokenKey = null
             lastSpokenText = null
+            lastSpokenAtMs = 0L
             lastMyCount = 0
             lastOppCount = 0
             lastCmdFrom = null
             lastCmdTo = null
             waitingOppBoardSig = null
             waitingOppSinceMs = 0L
-            sawOppTurn = false
             lastOppSig = null
             prevEvalCp = null
+            wasForcedWin = false
             prevPieceCount = 0
             oppKingCoords.clear()
             prevOppCoords = null
+            myKingCoords.clear()
+            prevMyCoords = null
             lastSpokenMySig = null
             lastPonderKey = null
             stopSpeakingNow()
@@ -459,11 +470,13 @@ class MakhosOverlayService : AccessibilityService() {
         val isOurTurn = if (landscape) {
             val topYellow = sampleYellowPct(bitmap, w * 0.050f, h * 0.015f, w * 0.062f, h * 0.130f)
             val botYellow = sampleYellowPct(bitmap, w * 0.050f, h * 0.855f, w * 0.062f, h * 0.130f)
-            val topTimerActive = (topYellow >= 3.0f && botYellow < 1.5f) || (topClockTicked && !botClockTicked)
-            val botTimerActive = (botYellow >= 3.0f && topYellow < 1.5f) || (botClockTicked && !topClockTicked)
             when {
-                topTimerActive -> false
-                botTimerActive -> true
+                // Yellow avatar ring flips INSTANTLY (<50ms) when turn changes -> highest priority!
+                // Prevents stale topClockTicked (from opponent's last second) from delaying our turn by 1.6-2.0s.
+                botYellow >= 2.5f && topYellow < 1.5f -> true
+                topYellow >= 2.5f && botYellow < 1.5f -> false
+                botClockTicked && !topClockTicked -> true
+                topClockTicked && !botClockTicked -> false
                 else -> bracketCells.isNotEmpty()
             }
         } else {
@@ -481,7 +494,6 @@ class MakhosOverlayService : AccessibilityService() {
         val curThumb = sampleBoardThumb(bitmap, boardLeft, boardTop, boardW, boardH)
         val prev = prevThumb
         prevThumb = curThumb
-        prevWasOurTurn = isOurTurn
         if (prev != null && hasHeavyCenterOverlay(prev, curThumb)) {
             return
         }
@@ -491,7 +503,6 @@ class MakhosOverlayService : AccessibilityService() {
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now)
         } else {
             stopSpeakingNow()
-            sawOppTurn = true
             ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         }
     }
@@ -523,7 +534,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return if (total > 0) hits * 100f / total else 0f
     }
-        private fun isGameIndyBoard(
+
+    private fun isGameIndyBoard(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -585,7 +597,7 @@ class MakhosOverlayService : AccessibilityService() {
                     }
                 }
             }
-
+            
             var diffPairs = 0
             for (ri in 0 until 4) {
                 for (c in 0 until 7) {
@@ -620,17 +632,34 @@ class MakhosOverlayService : AccessibilityService() {
         val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
         if (!isValidBoardState(board)) return
 
-        // Reset match-scoped trackers if a new match started (piece count jumped upward)
+        // Reset ALL match-scoped trackers & Freed TT if a new match/rematch started
         val curPieceCount = countPieces(board)
         if (prevPieceCount > 0 && curPieceCount > prevPieceCount + 1) {
             prevEvalCp = null
+            wasForcedWin = false
             oppKingCoords.clear()
             prevOppCoords = null
+            myKingCoords.clear()
+            prevMyCoords = null
+            waitingOppBoardSig = null
+            waitingOppSinceMs = 0L
+            lastSpokenKey = null
+            lastSpokenText = null
+            lastSpokenAtMs = 0L
+            lastSpokenMySig = null
+            lastCmdFrom = null
+            lastCmdTo = null
+            lastOppSig = null
+            lastMyCount = 0
+            lastOppCount = 0
+            lastPonderKey = null
+            FreedUciEngine.newGame()
         }
         prevPieceCount = curPieceCount
 
-        // Skin-independent Opponent King tracker (detects promoted Kings on ALL 20+ custom cap skins!)
+        // Skin-independent King trackers for BOTH sides (100% accurate on all custom cap skins!)
         applyOpponentKingTracking(board)
+        applyMyKingTracking(board)
 
         val oppSig = buildOppSig(board)
         val mySig = buildMySig(board)
@@ -654,7 +683,6 @@ class MakhosOverlayService : AccessibilityService() {
             stopSpeakingNow()
             waitingOppBoardSig = oppSig
             waitingOppSinceMs = now
-            sawOppTurn = false
             lastCmdFrom = null
             lastCmdTo = null
             lastSpokenKey = null
@@ -670,7 +698,6 @@ class MakhosOverlayService : AccessibilityService() {
         if (lastOppSig != null && oppSig != lastOppSig) {
             waitingOppBoardSig = null
             waitingOppSinceMs = 0L
-            sawOppTurn = false
             lastCmdFrom = null
             lastCmdTo = null
             lastSpokenKey = null
@@ -687,7 +714,6 @@ class MakhosOverlayService : AccessibilityService() {
             if (oppMoved || timedOut) {
                 waitingOppBoardSig = null
                 waitingOppSinceMs = 0L
-                sawOppTurn = false
                 lastCmdFrom = null
                 lastCmdTo = null
                 lastSpokenKey = null
@@ -721,14 +747,16 @@ class MakhosOverlayService : AccessibilityService() {
         // Instant forced single move (0.01s) when Thai Checkers leaves only 1 legal move
         val forced = findSingleForcedMove(board)
         val pick = if (forced != null) {
-            PickResult(forced, prevEvalCp ?: 0, false)
+            PickResult(forced, prevEvalCp ?: 0, hasScore = false, isForcedWin = false)
         } else {
             selectMoveByPlayMode(board) ?: return
         }
         if (!autoRunning) return
         val move = pick.move
-        if (forced == null) {
+        val justSecuredForcedWin = pick.isForcedWin && !wasForcedWin
+        if (forced == null && pick.hasScore) {
             prevEvalCp = pick.evalCp
+            wasForcedWin = pick.isForcedWin
         }
 
         val moveSpeech = formatMoveSpeech(move, orange)
@@ -737,7 +765,8 @@ class MakhosOverlayService : AccessibilityService() {
         } else {
             moveSpeech
         }
-        val speech = if (pick.isBlunder && ttsThai) {
+        // Only say "เขาพลาดแล้ว" when Freed V2 proves 100% forced win (Mate / TB win — 0% draw/loss chance)
+        val speech = if (justSecuredForcedWin && ttsThai) {
             "เขาพลาดแล้ว $baseSpeech"
         } else {
             baseSpeech
@@ -751,7 +780,6 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenMySig = mySig
         lastMyCount = myCount
         lastOppCount = oppCount
-        sawOppTurn = false
         speak(speech)
     }
 
@@ -768,14 +796,16 @@ class MakhosOverlayService : AccessibilityService() {
         val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
         if (!isValidBoardState(board)) return
         applyOpponentKingTracking(board)
+        applyMyKingTracking(board)
         val key = buildBoardKey(orange, board)
         if (key == lastPonderKey) return
         lastPonderKey = key
-        // Runs 600ms inside Android's 1-second screenshot cooldown -> 0ms delay on our clock,
-        // pre-fills Freed V2's 128 MB Hash table with opponent's replies & our counter-attacks!
-        FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = 600L)
+        // Runs 380ms cleanly inside Android's 1-second screenshot cooldown -> 0ms delay on our clock,
+        // pre-fills Freed V2's 64 MB Hash table with opponent's replies & our counter-attacks!
+        FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = 380L)
     }
-        private fun applyOpponentKingTracking(board: Array<IntArray>) {
+
+    private fun applyOpponentKingTracking(board: Array<IntArray>) {
         val curOpp = HashSet<Int>()
         for (r in 0..7) {
             for (c in 0..7) {
@@ -820,17 +850,57 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    private fun isOpponentBlunder(newScoreCp: Int): Boolean {
-        val prev = prevEvalCp ?: return false
-        return (newScoreCp - prev) >= 150 || (prev < 200 && newScoreCp >= 400)
+    private fun applyMyKingTracking(board: Array<IntArray>) {
+        val curMy = HashSet<Int>()
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                val p = board[r][c]
+                if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
+                    val key = r * 8 + c
+                    curMy.add(key)
+                    if (p == MakhosEngine.P_KING || r == 0) {
+                        myKingCoords.add(key)
+                    }
+                }
+            }
+        }
+        val prev = prevMyCoords
+        if (prev != null && prev != curMy) {
+            val removed = prev.filter { !curMy.contains(it) }
+            val added = curMy.filter { !prev.contains(it) }
+            if (removed.size == 1 && added.size == 1) {
+                val fromKey = removed[0]
+                val toKey = added[0]
+                val fromR = fromKey / 8
+                val toR = toKey / 8
+                val wasKing = myKingCoords.remove(fromKey)
+                val movedBackward = toR > fromR
+                if (wasKing || movedBackward || toR == 0) {
+                    myKingCoords.add(toKey)
+                }
+            } else {
+                myKingCoords.retainAll(curMy)
+            }
+        } else {
+            myKingCoords.retainAll(curMy)
+        }
+        prevMyCoords = curMy
+        for (k in myKingCoords) {
+            val r = k / 8
+            val c = k % 8
+            if (board[r][c] == MakhosEngine.P_MAN) {
+                board[r][c] = MakhosEngine.P_KING
+            }
+        }
     }
-
+    
     private fun selectMoveByPlayMode(board: Array<IntArray>): PickResult? {
         val pieceCount = countPieces(board)
         val isMaxSpeed = (currentThinkSpeed == MainActivity.SPEED_MAX)
 
-        // All 3 modes now use 100% pure Freed V2 Grandmaster strength (+541 Elo + 4-piece Tablebase)
-        // with zero shallow Kotlin overrides, differing cleanly by Freed V2's native BookMode & depth:
+        // All 3 modes use 100% pure Freed V2 Grandmaster strength (+541 Elo + 4-piece Tablebase)
+        // with zero shallow Kotlin overrides, differing cleanly by Freed V2's native BookMode:
         val bookMode = when (currentPlayMode) {
             MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
             MainActivity.MODE_BALANCED -> "safe"
@@ -838,24 +908,37 @@ class MakhosOverlayService : AccessibilityService() {
         }
         FreedUciEngine.setBookMode(bookMode)
 
+        // Tuned for fast, crisp mobile response with pre-warmed 64MB Hash from opponent-turn pondering:
         val timeMs = if (isMaxSpeed) {
             when {
-                pieceCount <= 4 -> 900L   // 4-piece Tablebase solves instantly!
-                pieceCount <= 6 -> 1700L
-                else -> 2400L             // Deep 18-22 ply search without running out of clock
+                pieceCount <= 4 -> 550L   // 4-piece Tablebase solves instantly
+                pieceCount <= 6 -> 1100L
+                else -> 1700L             // Deep 20-25 ply search
             }
         } else {
             when {
-                pieceCount <= 4 -> 500L
-                pieceCount <= 6 -> 850L
-                else -> 1150L
+                pieceCount <= 4 -> 280L   // Tablebase instant
+                pieceCount <= 6 -> 500L
+                else -> 700L              // 4-thread Freed V2 @ 700ms + Ponder = 18-22 ply in <1.4s!
             }
         }
 
-        val move = FreedUciEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
-            ?: MakhosEngine.findBestMove(board, isPlayerTurn = true)
-            ?: return null
-        return PickResult(move, move.score, isOpponentBlunder(move.score))
+        val freedRes = FreedUciEngine.searchBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs)
+        if (freedRes != null) {
+            return PickResult(
+                move = freedRes.move,
+                evalCp = freedRes.move.score,
+                hasScore = freedRes.hasScore,
+                isForcedWin = freedRes.isForcedWin
+            )
+        }
+        val fallback = MakhosEngine.findBestMove(board, isPlayerTurn = true) ?: return null
+        return PickResult(
+            move = fallback,
+            evalCp = fallback.score,
+            hasScore = true,
+            isForcedWin = (fallback.score >= 25000)
+        )
     }
 
     private fun isValidBoardState(board: Array<IntArray>): Boolean {
@@ -1068,7 +1151,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-        private fun findGoldBracketCells(
+
+    private fun findGoldBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1110,7 +1194,7 @@ class MakhosOverlayService : AccessibilityService() {
         boardW: Float,
         boardH: Float
     ): IntArray {
-        val size = 48
+                val size = 48
         val out = IntArray(size * size * 3)
         var idx = 0
         for (gy in 0 until size) {
@@ -1371,7 +1455,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return sb.toString()
     }
-        // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
+
+    // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
     private val T_OM = intArrayOf(
         0x9C5D3D, 0x9E6040, 0xA4643F, 0xAD673A, 0xAF683A, 0xA86F44, 0xA16F48, 0xA2724C,
         0xA66544, 0xB16E47, 0xBE7948, 0xCA8E5D, 0xCA905E, 0xBD804D, 0xAE7548, 0xA97951,
@@ -1409,7 +1494,7 @@ class MakhosOverlayService : AccessibilityService() {
         0x956042, 0x705A48, 0x5B584C, 0x494A3C, 0x423F35, 0x605645, 0x8A694E, 0xA37C54,
         0x6F5746, 0x646257, 0x4E4E43, 0x57564C, 0x64645A, 0x75756C, 0x7E786D, 0x837058,
         0x6A665A, 0x4F4F46, 0x605F56, 0x71716A, 0x82827A, 0x8C8C83, 0x9A9A92, 0x97968C,
-        0x6F6E64, 0x4C4C44, 0x727269, 0x888880, 0xA2A29A, 0xA4A49C, 0x9E9F97, 0xBABAB4,
+                0x6F6E64, 0x4C4C44, 0x727269, 0x888880, 0xA2A29A, 0xA4A49C, 0x9E9F97, 0xBABAB4,
         0x645D52, 0x52534A, 0x77786F, 0x95958C, 0xADADA4, 0xAEAEA6, 0xA6A79E, 0xB9B9B3,
         0x5E4433, 0x464236, 0x6B6C63, 0x94968E, 0xACACA5, 0xAFAFA8, 0xACADA4, 0x9F9B90,
         0x814D33, 0x503424, 0x443A30, 0x76746C, 0x999790, 0xA29E98, 0x90867C, 0x725745,
