@@ -39,7 +39,8 @@ jobs:
           echo "Using NDK: $NDK"
           CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
 
-          git clone --depth 1 --branch v2.0.0 https://github.com/1112eee2/Freed.git /tmp/Freed
+          git clone https://github.com/1112eee2/Freed.git /tmp/Freed
+          git -C /tmp/Freed checkout 18fafda2ee2851943fbedad6d0bf95fd5d42d391
           cd /tmp/Freed
 
           # Enable Clockless TB2-TB5 (max_pieces=5) in freed_uci.c; probe TB5 in endgame (<=7 pieces)
