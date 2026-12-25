@@ -11,6 +11,12 @@ import java.io.OutputStreamWriter
 object FreedUciEngine {
     private const val TAG = "FreedUci"
 
+    data class SearchResult(
+        val move: MakhosEngine.Move,
+        val hasScore: Boolean,
+        val isForcedWin: Boolean
+    )
+
     @Volatile private var appContext: Context? = null
     private var process: Process? = null
     private var writer: BufferedWriter? = null
@@ -18,14 +24,38 @@ object FreedUciEngine {
     private var initialized = false
     private val options = HashSet<String>()
     @Volatile private var currentBookMode = "sharp"
+    @Volatile private var lastStatusSummary = "กำลังเตรียม Freed V2..."
 
     fun init(context: Context) {
         appContext = context.applicationContext
     }
 
+    fun getStatusSummary(): String = lastStatusSummary
+
+    @Synchronized
+    fun isReady(): Boolean = initialized && process?.isAlive == true
+
     @Synchronized
     fun warmup(): Boolean {
         return ensureStarted()
+    }
+
+    @Synchronized
+    fun newGame() {
+        val w = writer ?: return
+        val r = reader ?: return
+        if (!initialized || process?.isAlive != true) return
+        try {
+            send(w, "ucinewgame")
+            send(w, "isready")
+            val t0 = System.currentTimeMillis()
+            while (System.currentTimeMillis() - t0 < 2000L) {
+                val line = r.readLine() ?: break
+                if (line.trim() == "readyok") break
+            }
+        } catch (_: Exception) {
+            shutdown()
+        }
     }
 
     @Synchronized
@@ -76,9 +106,13 @@ object FreedUciEngine {
     private fun ensureStarted(): Boolean {
         if (initialized && process?.isAlive == true) return true
         shutdown()
-        val ctx = appContext ?: return false
+        val ctx = appContext ?: run {
+            lastStatusSummary = "Freed ยังไม่ถูก init"
+            return false
+        }
         val bin = File(ctx.applicationInfo.nativeLibraryDir, "libfreed.so")
         if (!bin.exists()) {
+            lastStatusSummary = "ไม่พบ libfreed.so (ใช้เอนจินสำรอง)"
             Log.w(TAG, "libfreed.so not found at ${bin.absolutePath}")
             return false
         }
@@ -115,14 +149,17 @@ object FreedUciEngine {
                 }
             }
             if (!gotUciOk) {
+                lastStatusSummary = "Freed V2 ไม่ตอบ uciok (ใช้เอนจินสำรอง)"
                 shutdown()
                 return false
             }
 
+            // Optimal mobile big.LITTLE threading: 2-4 threads avoids little-core contention & throttling,
+            // and 64 MB Hash prevents Android LMK from killing the background process mid-match.
             val cores = Runtime.getRuntime().availableProcessors()
-            val threads = (cores - 2).coerceIn(2, 6)
+            val threads = (cores / 2).coerceIn(2, 4)
             setOpt(w, "Threads", threads.toString())
-            setOpt(w, "Hash", "128")
+            setOpt(w, "Hash", "64")
             if (bookFile != null) {
                 setOpt(w, "BookFile", bookFile.absolutePath)
                 setOpt(w, "BookMode", currentBookMode)
@@ -136,7 +173,7 @@ object FreedUciEngine {
                 }
             }
             if (tb4File != null) {
-                for (opt in listOf("ClocklessTbDir", "TbPath", "TBPath", "TablebasePath", "SyzygyPath")) {
+                for (opt in listOf("TbDir", "TablebaseDir", "ClocklessTbDir", "TbPath", "TBPath", "TablebasePath", "SyzygyPath")) {
                     if (options.contains(opt)) {
                         setOpt(w, opt, ctx.filesDir.absolutePath)
                     }
@@ -154,13 +191,21 @@ object FreedUciEngine {
                 }
             }
             if (!gotReady) {
+                lastStatusSummary = "Freed V2 ไม่ตอบ readyok (ใช้เอนจินสำรอง)"
                 shutdown()
                 return false
             }
             initialized = true
-            Log.i(TAG, "Freed V2 UCI ready (threads=$threads, hash=128MB, book=${bookFile != null}, nnue=${nnueFile != null}, tb4=${tb4File != null})")
+            val tags = ArrayList<String>(4)
+            tags.add("${threads}T")
+            if (nnueFile != null) tags.add("NNUE")
+            if (bookFile != null) tags.add("Book")
+            if (tb4File != null) tags.add("TB4")
+            lastStatusSummary = "Freed V2 พร้อม (${tags.joinToString(" · ")})"
+            Log.i(TAG, lastStatusSummary)
             true
         } catch (e: Exception) {
+            lastStatusSummary = "Freed V2 เริ่มไม่สำเร็จ (ใช้เอนจินสำรอง)"
             Log.e(TAG, "Failed to start Freed UCI", e)
             shutdown()
             false
@@ -213,26 +258,69 @@ object FreedUciEngine {
     }
 
     @Synchronized
-    fun findBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 4500L): MakhosEngine.Move? {
+    fun findBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 1200L): MakhosEngine.Move? {
+        return searchBestMove(board, isPlayerTurn, moveTimeMs)?.move
+    }
+
+    @Synchronized
+    fun searchBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 1200L): SearchResult? {
+        val first = runSearchOnce(board, isPlayerTurn, moveTimeMs)
+        if (first != null) return first
+        // If subprocess died mid-game, restart once cleanly instead of dropping to weak fallback
+        if (process?.isAlive != true) {
+            shutdown()
+            return runSearchOnce(board, isPlayerTurn, moveTimeMs)
+        }
+        return null
+    }
+
+    private fun runSearchOnce(board: Array<IntArray>, isPlayerTurn: Boolean, moveTimeMs: Long): SearchResult? {
         if (!ensureStarted()) return null
         val w = writer ?: return null
         val r = reader ?: return null
         return try {
+            // Drain any stale buffered lines so we never read a previous search's bestmove
+            while (r.ready()) {
+                r.readLine() ?: break
+            }
+
             val fen = buildFen(board, isPlayerTurn)
             send(w, "position fen $fen")
             send(w, "go movetime $moveTimeMs")
 
             var bestMoveToken: String? = null
             var lastScore = 0
-            val deadline = System.currentTimeMillis() + moveTimeMs + 4000L
+            var hasScore = false
+            var isForcedWin = false
+            val deadline = System.currentTimeMillis() + moveTimeMs + 3500L
             while (System.currentTimeMillis() < deadline) {
                 val line = r.readLine() ?: break
                 val trimmed = line.trim()
                 if (trimmed.startsWith("info ")) {
-                    val cpIdx = trimmed.indexOf(" score cp ")
-                    if (cpIdx >= 0) {
-                        val tok = trimmed.substring(cpIdx + 10).trim().split(' ').firstOrNull()
-                        tok?.toIntOrNull()?.let { lastScore = it }
+                    val mateIdx = trimmed.indexOf(" score mate ")
+                    if (mateIdx >= 0) {
+                        val tok = trimmed.substring(mateIdx + 12).trim().split(' ').firstOrNull()
+                        tok?.toIntOrNull()?.let { m ->
+                            hasScore = true
+                            if (m > 0) {
+                                lastScore = 30000 - m.coerceAtMost(500)
+                                isForcedWin = true
+                            } else if (m < 0) {
+                                lastScore = -30000 - m.coerceAtLeast(-500)
+                                isForcedWin = false
+                            }
+                        }
+                    } else {
+                        val cpIdx = trimmed.indexOf(" score cp ")
+                        if (cpIdx >= 0) {
+                            val tok = trimmed.substring(cpIdx + 10).trim().split(' ').firstOrNull()
+                            tok?.toIntOrNull()?.let { cp ->
+                                lastScore = cp
+                                hasScore = true
+                                // Freed V2 reports >= 20000 cp for proven TB / mate-band forced wins
+                                isForcedWin = (cp >= 20000)
+                            }
+                        }
                     }
                 } else if (trimmed.startsWith("bestmove ")) {
                     val tok = trimmed.removePrefix("bestmove ").trim().split(' ').firstOrNull()
@@ -268,7 +356,7 @@ object FreedUciEngine {
                     }
                 }
             }
-            MakhosEngine.Move(
+            val move = MakhosEngine.Move(
                 fromRow = path.first().first,
                 fromCol = path.first().second,
                 toRow = path.last().first,
@@ -277,6 +365,7 @@ object FreedUciEngine {
                 score = lastScore,
                 path = path
             )
+            SearchResult(move = move, hasScore = hasScore, isForcedWin = isForcedWin)
         } catch (e: Exception) {
             Log.e(TAG, "Freed UCI search error", e)
             shutdown()
