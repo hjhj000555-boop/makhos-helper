@@ -292,9 +292,7 @@ class MakhosOverlayService : AccessibilityService() {
         autoRunning = false
         mainHandler.removeCallbacks(pollRunnable)
         pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingSpeakRunnable = null
         pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingReleaseRunnable = null
         try { tts?.stop() } catch (_: Exception) { }
         releaseAudioFocusNow()
         resetAllState()
@@ -332,17 +330,19 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    private fun boardNum(r: Int, c: Int, playerOrange: Boolean): Int {
+    private fun boardNum(r: Int, c: Int, playerOrange: Boolean, landscape: Boolean): Int {
         val idx = r * 4 + c / 2 + 1
-        return if (!playerOrange) 33 - idx else idx
+        // Online (landscape): white side flips numbering (32 at top, 1 at bottom).
+        // Bot (portrait): board numbering is ALWAYS 1 at top .. 32 at bottom regardless of color.
+        return if (landscape && !playerOrange) 33 - idx else idx
     }
 
-    private fun formatMoveSpeech(move: MakhosEngine.Move, orange: Boolean): String {
+    private fun formatMoveSpeech(move: MakhosEngine.Move, orange: Boolean, landscape: Boolean): String {
         val joiner = if (ttsThai) " ไป " else " to "
         return if (move.path.size > 2) {
-            move.path.joinToString(joiner) { boardNum(it.first, it.second, orange).toString() }
+            move.path.joinToString(joiner) { boardNum(it.first, it.second, orange, landscape).toString() }
         } else {
-            "${boardNum(move.fromRow, move.fromCol, orange)}$joiner${boardNum(move.toRow, move.toCol, orange)}"
+            "${boardNum(move.fromRow, move.fromCol, orange, landscape)}$joiner${boardNum(move.toRow, move.toCol, orange, landscape)}"
         }
     }
 
@@ -502,7 +502,7 @@ class MakhosOverlayService : AccessibilityService() {
 
         val now = System.currentTimeMillis()
         if (isOurTurn) {
-            handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now)
+            handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape)
         } else {
             stopSpeakingNow()
             ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
@@ -597,9 +597,9 @@ class MakhosOverlayService : AccessibilityService() {
                             lightInliers++
                         }
                     }
-                }
+                                    }
             }
-            
+
             var diffPairs = 0
             for (ri in 0 until 4) {
                 for (c in 0 until 7) {
@@ -626,7 +626,8 @@ class MakhosOverlayService : AccessibilityService() {
         botBg: FloatArray,
         bracketCells: List<Pair<Int, Int>>,
         goldCells: List<Pair<Int, Int>>,
-        now: Long
+        now: Long,
+        landscape: Boolean
     ) {
         val orange = detectPlayerOrangeSafe(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
         lastKnownOrange = orange
@@ -637,6 +638,7 @@ class MakhosOverlayService : AccessibilityService() {
         // Reset ALL match-scoped trackers & Freed TT if a new match/rematch started
         val curPieceCount = countPieces(board)
         if (prevPieceCount > 0 && curPieceCount > prevPieceCount + 1) {
+            lastKnownOrange = null
             prevEvalCp = null
             wasForcedWin = false
             oppKingCoords.clear()
@@ -763,7 +765,7 @@ class MakhosOverlayService : AccessibilityService() {
             wasForcedWin = pick.isForcedWin
         }
 
-        val moveSpeech = formatMoveSpeech(move, orange)
+        val moveSpeech = formatMoveSpeech(move, orange, landscape)
         val baseSpeech = if (move.captures.size >= 2 && ttsThai) {
             "กิน ${move.captures.size} ต่อ $moveSpeech"
         } else {
@@ -895,11 +897,11 @@ class MakhosOverlayService : AccessibilityService() {
             val r = k / 8
             val c = k % 8
             if (board[r][c] == MakhosEngine.P_MAN) {
-                board[r][c] = MakhosEngine.P_KING
+                                board[r][c] = MakhosEngine.P_KING
             }
         }
     }
-    
+
     private fun selectMoveByPlayMode(board: Array<IntArray>): PickResult? {
         val pieceCount = countPieces(board)
         val isMaxSpeed = (currentThinkSpeed == MainActivity.SPEED_MAX)
@@ -1195,11 +1197,11 @@ class MakhosOverlayService : AccessibilityService() {
     private fun sampleBoardThumb(
         bmp: Bitmap,
         boardLeft: Float,
-        boardTop: Float,
+                boardTop: Float,
         boardW: Float,
         boardH: Float
     ): IntArray {
-                val size = 48
+        val size = 48
         val out = IntArray(size * size * 3)
         var idx = 0
         for (gy in 0 until size) {
@@ -1342,10 +1344,12 @@ class MakhosOverlayService : AccessibilityService() {
         if (validVotes > 0 && abs(orangeSum - whiteSum) >= 0.05f * validVotes) {
             return orangeSum >= whiteSum
         }
-        // 3) Board-based color proof (works in Portrait Bot mode where there are NO green brackets!)
+        // 3) Portrait Bot mode (no green brackets): lock onto our detected side from early game
+        //    so pieces crossing into the opponent's half midgame never flip our color!
+        if (lastKnownOrange != null) return lastKnownOrange!!
         val boardGuess = detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
         if (boardGuess != null) return boardGuess
-        return lastKnownOrange ?: true
+        return true
     }
 
     private fun detectPlayerOrangeFromBoard(
@@ -1492,14 +1496,13 @@ class MakhosOverlayService : AccessibilityService() {
         0x8B5638, 0x96582D, 0xC57A3E, 0xDA985D, 0xDA995F, 0xD08549, 0xAC6431, 0x925A39,
         0x965A3B, 0x804C2F, 0x844E27, 0xA26535, 0xA66838, 0x94582E, 0x885231, 0x925A3C
     )
-
-    private val T_OK = intArrayOf(
+        private val T_OK = intArrayOf(
         0x926541, 0xA16A3E, 0xB57141, 0xB77242, 0xAA6439, 0xA16542, 0x946742, 0x967449,
         0x9B6F42, 0xA0835E, 0xBF8A5E, 0xBE7C4B, 0xB27D51, 0xBC7849, 0xA3683A, 0x936E44,
         0xB57746, 0xA28B70, 0xC48755, 0xAD8F6E, 0x8F9C8E, 0xB39D80, 0xC4895D, 0xAB6639,
         0xC37A43, 0xA97B54, 0xCB834A, 0xAF8F6D, 0x759A9A, 0x779B9C, 0x9A9989, 0xAD6C46,
         0xB36D39, 0xAB6737, 0xCF854B, 0xC28B5F, 0x9A8871, 0x69878A, 0x648B93, 0x947361,
-                0x8B5630, 0x925429, 0xC98048, 0xD09866, 0xBE845A, 0x9F7E64, 0x7E7A73, 0xA4694F,
+        0x8B5630, 0x925429, 0xC98048, 0xD09866, 0xBE845A, 0x9F7E64, 0x7E7A73, 0xA4694F,
         0x7C4E33, 0x6A4026, 0xA65E2F, 0xCC8756, 0xC9885A, 0xBD6E45, 0xAD6241, 0xA25231,
         0x8A5737, 0x75472E, 0x784324, 0x9B552E, 0xAF5F38, 0xAB522D, 0x984C29, 0x88492C
     )
