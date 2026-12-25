@@ -329,7 +329,8 @@ object FreedUciEngine {
                 shutdownLocked()
                 return false
             }
-                        // 2 threads avoids tail-latency stalls across Android big.LITTLE cores, and 64 MB Hash avoids LMK.
+
+            // 2 threads avoids tail-latency stalls across Android big.LITTLE cores, and 64 MB Hash avoids LMK.
             val cores = Runtime.getRuntime().availableProcessors()
             val threads = cores.coerceIn(1, 2)
             setOpt(w, "Threads", threads.toString())
@@ -387,8 +388,7 @@ object FreedUciEngine {
             false
         }
     }
-
-    private fun send(w: BufferedWriter, cmd: String) {
+        private fun send(w: BufferedWriter, cmd: String) {
         synchronized(w) {
             w.write(cmd)
             w.write("\n")
@@ -621,7 +621,7 @@ object FreedUciEngine {
             }
 
             // Cross-check against legal moves so short multi-capture tokens or desynced moves never slip through
-            val legalMoves = MakhosEngine.getLegalMoves(board, isPlayerTurn)
+            val legalMoves = generateLegalMoves(board, isPlayerTurn)
             val candidates = legalMoves.filter {
                 it.fromRow == fromSq.first && it.fromCol == fromSq.second &&
                     it.toRow == toSq.first && it.toCol == toSq.second
@@ -658,5 +658,109 @@ object FreedUciEngine {
             shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
             null
         }
+    }
+
+    private fun generateLegalMoves(board: Array<IntArray>, isPlayer: Boolean): List<MakhosEngine.Move> {
+        val captures = ArrayList<MakhosEngine.Move>()
+        val dirs = if (isPlayer) {
+            arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
+        } else {
+            arrayOf(1 to -1, 1 to 1, -1 to -1, -1 to 1)
+        }
+        val promoRow = if (isPlayer) 0 else 7
+        fun isOwn(p: Int) = if (isPlayer) (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) else (p == MakhosEngine.O_MAN || p == MakhosEngine.O_KING)
+        fun isEnemy(p: Int) = if (isPlayer) (p == MakhosEngine.O_MAN || p == MakhosEngine.O_KING) else (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING)
+        fun isKingPiece(p: Int) = (p == MakhosEngine.P_KING || p == MakhosEngine.O_KING)
+
+        fun dfsJumps(
+            fromR: Int,
+            fromC: Int,
+            r: Int,
+            c: Int,
+            king: Boolean,
+            path: MutableList<Pair<Int, Int>>,
+            caps: MutableList<Pair<Int, Int>>,
+            capSet: MutableSet<Int>
+        ) {
+            var extended = false
+            val dEnd = if (king) 3 else 1
+            for (d in 0..dEnd) {
+                val dr = dirs[d].first
+                val dc = dirs[d].second
+                var nr = r + dr
+                var nc = c + dc
+                if (king) {
+                    while (nr in 0..7 && nc in 0..7 && (board[nr][nc] == MakhosEngine.EMPTY || (nr == fromR && nc == fromC))) {
+                        nr += dr
+                        nc += dc
+                    }
+                }
+                if (nr !in 0..7 || nc !in 0..7) continue
+                if (!isEnemy(board[nr][nc])) continue
+                val capKey = nr * 8 + nc
+                if (capSet.contains(capKey)) continue
+                val lr = nr + dr
+                val lc = nc + dc
+                if (lr !in 0..7 || lc !in 0..7) continue
+                val land = board[lr][lc]
+                if (land != MakhosEngine.EMPTY && !(lr == fromR && lc == fromC)) continue
+
+                extended = true
+                path.add(lr to lc)
+                caps.add(nr to nc)
+                capSet.add(capKey)
+                val promoted = !king && lr == promoRow
+                if (promoted) {
+                    captures.add(
+                        MakhosEngine.Move(fromR, fromC, lr, lc, ArrayList(caps), 0, ArrayList(path))
+                    )
+                } else {
+                    dfsJumps(fromR, fromC, lr, lc, king, path, caps, capSet)
+                }
+                capSet.remove(capKey)
+                caps.removeAt(caps.size - 1)
+                path.removeAt(path.size - 1)
+            }
+            if (!extended && caps.isNotEmpty()) {
+                captures.add(
+                    MakhosEngine.Move(fromR, fromC, r, c, ArrayList(caps), 0, ArrayList(path))
+                )
+            }
+        }
+
+        for (r in 0..7) {
+            for (c in 0..7) {
+                val p = board[r][c]
+                if (isOwn(p)) {
+                    dfsJumps(r, c, r, c, isKingPiece(p), mutableListOf(r to c), mutableListOf(), HashSet())
+                }
+            }
+        }
+        if (captures.isNotEmpty()) return captures
+
+        val quiets = ArrayList<MakhosEngine.Move>()
+        for (r in 0..7) {
+            for (c in 0..7) {
+                val p = board[r][c]
+                if (!isOwn(p)) continue
+                val king = isKingPiece(p)
+                val dEnd = if (king) 3 else 1
+                for (d in 0..dEnd) {
+                    val dr = dirs[d].first
+                    val dc = dirs[d].second
+                    var nr = r + dr
+                    var nc = c + dc
+                    while (nr in 0..7 && nc in 0..7 && board[nr][nc] == MakhosEngine.EMPTY) {
+                        quiets.add(
+                            MakhosEngine.Move(r, c, nr, nc, emptyList(), 0, listOf(r to c, nr to nc))
+                        )
+                        if (!king) break
+                        nr += dr
+                        nc += dc
+                    }
+                }
+            }
+        }
+        return quiets
     }
 }
