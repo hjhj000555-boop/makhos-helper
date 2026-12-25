@@ -103,6 +103,9 @@ jobs:
           test -s app/src/main/assets/freed_book.dat
 
           # 2) Build & verify exact Clockless Endgame Tablebases (2..4 pieces) directly from Freed V2 source
+          # Patch MSVC-only __cpuidex in makhos_tb4.c for Linux GCC portability
+          sed -i 's/__cpuidex(registers, 7, 0);/registers[1] = __builtin_cpu_supports("bmi2") ? (1 << 8) : 0;/' \
+            /tmp/Freed/native/makhos_tb4.c
           gcc -O3 -std=c17 -D_GNU_SOURCE -fopenmp -I/tmp/Freed/native \
             /tmp/Freed/native/makhos_tb_clockless.c -o /tmp/makhos_tb_clockless -lm -lpthread
           THREADS=$(nproc)
