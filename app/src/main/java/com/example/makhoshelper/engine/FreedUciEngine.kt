@@ -36,9 +36,14 @@ object FreedUciEngine {
     @Volatile private var initialized = false
     @Volatile private var searching = false
     @Volatile private var activeSearchReq = 0
-    @Volatile private var activeSearchKey: String? = null
+    private val reqLock = Any()
+    private var latestKey: String? = null
+    private var doneKey: String? = null
+    private var doneResult: SearchResult? = null
+    private var doneAtMs = 0L
     private val options = HashSet<String>()
     @Volatile private var currentBookMode = "sharp"
+    private var appliedBookMode = ""
     @Volatile private var lastStatusSummary = "กำลังเตรียม Freed V2..."
     @Volatile private var lastStartFailAtMs = 0L
     private val booting = AtomicBoolean(false)
@@ -74,7 +79,15 @@ object FreedUciEngine {
         searchCache.clear()
     }
 
-    fun stopSearch(expectedReq: Int = 0) {
+    fun stopSearch() {
+        synchronized(reqLock) {
+            latestKey = null
+            latestReq.incrementAndGet()
+            stopSearchInternal()
+        }
+    }
+
+    private fun stopSearchInternal(expectedReq: Int = 0) {
         if (!searching) return
         val w = writer ?: return
         try {
@@ -117,15 +130,21 @@ object FreedUciEngine {
     }
 
     fun newGame() {
-        latestReq.incrementAndGet()
+        synchronized(reqLock) {
+            latestKey = null
+            latestReq.incrementAndGet()
+            stopSearchInternal()
+        }
         clearSearchCache()
-        stopSearch()
         controlExecutor.execute { newGameBlocking() }
     }
 
     private fun newGameBlocking() {
         var needsReboot = false
         synchronized(this) {
+            doneKey = null
+            doneResult = null
+            doneAtMs = 0L
             val w = writer ?: return
             val q = lineQueue ?: return
             if (!initialized || process?.isAlive != true) return
@@ -153,24 +172,16 @@ object FreedUciEngine {
             "safe", "sharp", "sharp-varied" -> mode
             else -> "sharp"
         }
-        if (clean == currentBookMode) return
         currentBookMode = clean
-        controlExecutor.execute {
-            synchronized(this) {
-                val w = writer ?: return@synchronized
-                if (initialized && process?.isAlive == true) {
-                    try {
-                        setOpt(w, "BookMode", currentBookMode)
-                    } catch (_: Exception) { }
-                }
-            }
-        }
     }
 
     fun shutdown() {
-        latestReq.incrementAndGet()
+        synchronized(reqLock) {
+            latestKey = null
+            latestReq.incrementAndGet()
+            stopSearchInternal()
+        }
         clearSearchCache()
-        stopSearch()
         controlExecutor.execute {
             synchronized(this) {
                 shutdownLocked("Freed V2 หยุดทำงาน")
@@ -182,7 +193,10 @@ object FreedUciEngine {
         initialized = false
         searching = false
         activeSearchReq = 0
-        activeSearchKey = null
+        appliedBookMode = ""
+        doneKey = null
+        doneResult = null
+        doneAtMs = 0L
         clearSearchCache()
         if (statusOnShutdown != null && lastStatusSummary.startsWith("Freed V2 พร้อม")) {
             lastStatusSummary = statusOnShutdown
@@ -387,9 +401,13 @@ object FreedUciEngine {
             }
             val bookEnabled = bookFile != null && (options.isEmpty() || options.contains("BookFile"))
             if (bookEnabled && bookFile != null) {
+                val initMode = currentBookMode
                 setOpt(w, "BookFile", bookFile.absolutePath)
-                setOpt(w, "BookMode", currentBookMode)
+                setOpt(w, "BookMode", initMode)
                 setOpt(w, "OwnBook", "true")
+                appliedBookMode = initMode
+            } else {
+                appliedBookMode = ""
             }
             if (tbInfo != null && options.contains("ClocklessTbDir")) {
                 setOpt(w, "ClocklessTbDir", tbInfo.first.absolutePath)
@@ -502,7 +520,23 @@ object FreedUciEngine {
     }
 
     fun searchBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 1200L): SearchResult? {
+        val arrivedAtMs = SystemClock.elapsedRealtime()
         val snap = Array(8) { board[it].copyOf() }
+        val fen = buildFen(snap, isPlayerTurn)
+        val mode = currentBookMode
+        val cacheable = (mode != "sharp-varied")
+        val cacheKey = "$fen|$mode|$moveTimeMs"
+
+        // Issue or deduplicate request ID up front so cache hits and forced moves also cancel stale searches
+        val id = synchronized(reqLock) {
+            if (cacheKey == latestKey) {
+                latestReq.get()
+            } else {
+                latestKey = cacheKey
+                latestReq.incrementAndGet().also { stopSearchInternal() }
+            }
+        }
+
         val legalMoves = generateLegalMoves(snap, isPlayerTurn)
         if (legalMoves.isEmpty()) return null
         if (legalMoves.size == 1) {
@@ -510,37 +544,34 @@ object FreedUciEngine {
             return SearchResult(move = legalMoves[0], hasScore = false, isForcedWin = false)
         }
 
-        val fen = buildFen(snap, isPlayerTurn)
-        val cacheKey = "$fen|$currentBookMode|$moveTimeMs"
-        getCachedResult(cacheKey)?.let { return it }
+        if (cacheable) {
+            getCachedResult(cacheKey)?.let { return it }
+        }
 
         if (!isReady()) {
             rebootInBackground()
             return null
         }
 
-        // If the exact same position/mode/time is already being searched, let it finish instead of cancelling it
-        val sameInFlight = searching && activeSearchKey == cacheKey
-        val id = if (sameInFlight) {
-            latestReq.get()
-        } else {
-            val nextId = latestReq.incrementAndGet()
-            stopSearch()
-            nextId
-        }
-
         return synchronized(this) {
-            getCachedResult(cacheKey)?.let { return@synchronized it }
+            if (id != latestReq.get()) return@synchronized null
+            if (cacheKey == doneKey && doneAtMs >= arrivedAtMs) return@synchronized doneResult
+            if (cacheable) {
+                getCachedResult(cacheKey)?.let { return@synchronized it }
+            }
             val result =
-                if (id == latestReq.get() && isReady()) {
-                    runSearchOnce(snap, isPlayerTurn, moveTimeMs, id, fen, cacheKey, legalMoves)
+                if (isReady()) {
+                    runSearchOnce(snap, isPlayerTurn, moveTimeMs, id, fen, mode, legalMoves)
                 } else {
                     null
                 }
             if (id == latestReq.get() && !isReady()) rebootInBackground()
             val valid = result?.takeIf { id == latestReq.get() }
             if (valid != null) {
-                putCachedResult(cacheKey, valid)
+                doneKey = cacheKey
+                doneResult = valid
+                doneAtMs = SystemClock.elapsedRealtime()
+                if (cacheable) putCachedResult(cacheKey, valid)
             }
             valid
         }
@@ -551,7 +582,7 @@ object FreedUciEngine {
         moveTimeMs: Long,
         reqId: Int,
         fen: String,
-        cacheKey: String,
+        mode: String,
         legalMoves: List<MakhosEngine.Move>
     ): SearchResult? {
         if (!isReady()) return null
@@ -561,10 +592,14 @@ object FreedUciEngine {
             // Drain any stale buffered lines so we never read a previous search's bestmove
             q.clear()
 
+            if (mode != appliedBookMode) {
+                setOpt(w, "BookMode", mode)
+                appliedBookMode = mode
+            }
+
             send(w, "position fen $fen")
             synchronized(w) {
                 activeSearchReq = reqId
-                activeSearchKey = cacheKey
                 searching = true
                 w.write("go movetime $moveTimeMs\n")
                 if (reqId != latestReq.get()) {
@@ -702,7 +737,6 @@ object FreedUciEngine {
                     searching = false
                     if (activeSearchReq == reqId) {
                         activeSearchReq = 0
-                        activeSearchKey = null
                     }
                 }
                 stopFuture.cancel(false)
