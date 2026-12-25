@@ -7,6 +7,7 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.util.zip.ZipInputStream
 
 object FreedUciEngine {
     private const val TAG = "FreedUci"
@@ -106,6 +107,48 @@ object FreedUciEngine {
         }
     }
 
+    private fun extractTb4DirIfPresent(ctx: Context): File? {
+        val dir = File(ctx.filesDir, "tb4")
+        val marker = File(dir, ".tb4_v1_ready")
+        if (marker.exists() && dir.listFiles()?.any { it.name.startsWith("tbc_") && it.name.endsWith(".bin") } == true) {
+            return dir
+        }
+        return try {
+            ctx.assets.open("freed_tb4.dat").use { raw ->
+                if (!dir.exists()) dir.mkdirs()
+                ZipInputStream(raw.buffered()).use { zis ->
+                    val buf = ByteArray(65536)
+                    var count = 0
+                    while (true) {
+                        val entry = zis.nextEntry ?: break
+                        val name = File(entry.name).name
+                        if (!entry.isDirectory && name.startsWith("tbc_") && name.endsWith(".bin")) {
+                            val outFile = File(dir, name)
+                            outFile.outputStream().buffered().use { out ->
+                                while (true) {
+                                    val n = zis.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                            count++
+                        }
+                        zis.closeEntry()
+                    }
+                    if (count >= 10) {
+                        marker.writeText("ok:$count")
+                        dir
+                    } else {
+                        null
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "TB4 asset not available or extract failed", e)
+            null
+        }
+    }
+
     private fun ensureStarted(): Boolean {
         if (initialized && process?.isAlive == true) return true
         shutdown()
@@ -120,9 +163,10 @@ object FreedUciEngine {
             return false
         }
         return try {
-            val bookFile = copyAssetIfPresent(ctx, "freed_book.dat", "freed_book.mkbook.gz") ?: copyAssetIfPresent(ctx, "freed_book.mkbook.gz")
+            val bookFile = copyAssetIfPresent(ctx, "freed_book.dat", "freed_book.mkbook.gz")
+                ?: copyAssetIfPresent(ctx, "freed_book.mkbook.gz")
             val nnueFile = copyAssetIfPresent(ctx, "freed.nnue")
-            val tb4File = copyAssetIfPresent(ctx, "tb4_np80.compact.bin")
+            val tb4Dir = extractTb4DirIfPresent(ctx)
 
             val pb = ProcessBuilder(bin.absolutePath, "uci")
             pb.directory(ctx.filesDir)
@@ -175,20 +219,22 @@ object FreedUciEngine {
                     }
                 }
             }
-            if (tb4File != null) {
-                for (opt in listOf("TbDir", "TablebaseDir", "ClocklessTbDir", "TbPath", "TBPath", "TablebasePath", "SyzygyPath")) {
-                    if (options.contains(opt)) {
-                        setOpt(w, opt, ctx.filesDir.absolutePath)
-                    }
-                }
+            if (tb4Dir != null && options.contains("ClocklessTbDir")) {
+                setOpt(w, "Rules", "invincible2")
+                setOpt(w, "ClocklessTbDir", tb4Dir.absolutePath)
             }
 
             send(w, "isready")
             var gotReady = false
+            var tb4VerifiedReady = false
             val t1 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - t1 < 6000L) {
+            while (System.currentTimeMillis() - t1 < 15000L) {
                 val line = r.readLine() ?: break
-                if (line.trim() == "readyok") {
+                val trimmed = line.trim()
+                if (trimmed.contains("clockless TB") && trimmed.contains("ready")) {
+                    tb4VerifiedReady = true
+                }
+                if (trimmed == "readyok") {
                     gotReady = true
                     break
                 }
@@ -204,7 +250,7 @@ object FreedUciEngine {
             // NNUE weights are compiled directly into libfreed.so (arm64-neon / arm64-dotprod)
             tags.add("NNUE")
             if (bookFile != null) tags.add("Book")
-            if (tb4File != null) tags.add("TB4")
+            if (tb4VerifiedReady) tags.add("TB4")
             lastStatusSummary = "Freed V2 พร้อม (${tags.joinToString(" · ")})"
             Log.i(TAG, lastStatusSummary)
             true
@@ -315,6 +361,17 @@ object FreedUciEngine {
                                 isForcedWin = false
                             }
                         }
+                    } else if (trimmed.startsWith("info string wdl ")) {
+                        val wdl = trimmed.removePrefix("info string wdl ").trim()
+                        when (wdl) {
+                            "WIN" -> {
+                                hasScore = true
+                                isForcedWin = true
+                            }
+                            "DRAW", "LOSS", "UNKNOWN" -> {
+                                isForcedWin = false
+                            }
+                        }
                     } else {
                         val cpIdx = trimmed.indexOf(" score cp ")
                         if (cpIdx >= 0) {
@@ -323,8 +380,8 @@ object FreedUciEngine {
                                 val isUpper = trimmed.contains(" upperbound")
                                 lastScore = cp
                                 hasScore = true
-                                // Proven forced win / TB win band only (0% draw or loss chance)
-                                isForcedWin = (!isUpper && cp >= 25000)
+                                // Freed V2 official proven-win band (freed_uci.c: score >= 400000 == WDL WIN)
+                                isForcedWin = (!isUpper && cp >= 400000)
                             }
                         }
                     }
