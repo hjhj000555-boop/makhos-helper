@@ -297,12 +297,13 @@ class MakhosOverlayService : AccessibilityService() {
         releaseAudioFocusNow()
         resetAllState()
     }
-        private fun resetAllState() {
+
+    private fun resetAllState() {
         prevThumb = null
         prevBotClockThumb = null
         prevTopClockThumb = null
         lastKnownOrange = null
-        lastSpokenKey = null
+                lastSpokenKey = null
         lastSpokenText = null
         lastSpokenAtMs = 0L
         lastMyCount = 0
@@ -332,9 +333,8 @@ class MakhosOverlayService : AccessibilityService() {
 
     private fun boardNum(r: Int, c: Int, playerOrange: Boolean, landscape: Boolean): Int {
         val idx = r * 4 + c / 2 + 1
-        // Online (landscape): white side flips numbering (32 at top, 1 at bottom).
-        // Bot (portrait): board numbering is ALWAYS 1 at top .. 32 at bottom regardless of color.
-        return if (landscape && !playerOrange) 33 - idx else idx
+        // Both Online (landscape) & Bot (portrait): Orange uses 1..32 (top->bottom), White flips 32..1 (33 - idx).
+        return if (playerOrange) idx else 33 - idx
     }
 
     private fun formatMoveSpeech(move: MakhosEngine.Move, orange: Boolean, landscape: Boolean): String {
@@ -419,6 +419,7 @@ class MakhosOverlayService : AccessibilityService() {
 
         // 0) Guard: stay silent outside GameIndy (checkerboard detector works on ALL 13 board skins!)
         if (!isGameIndyBoard(bitmap, boardLeft, boardTop, cellW, cellH)) {
+            lastKnownOrange = null
             prevThumb = null
             prevBotClockThumb = null
             prevTopClockThumb = null
@@ -470,16 +471,13 @@ class MakhosOverlayService : AccessibilityService() {
         prevTopClockThumb = curTopClock
 
         val isOurTurn = if (landscape) {
-            val topYellow = sampleYellowPct(bitmap, w * 0.050f, h * 0.015f, w * 0.062f, h * 0.130f)
-            val botYellow = sampleYellowPct(bitmap, w * 0.050f, h * 0.855f, w * 0.062f, h * 0.130f)
+            // Immune to opponent's orange/yellow avatar pictures (e.g. hourglass icons):
+            // Green brackets [ ] appear/disappear in <50ms on our turn; clock tick resolves lag/stuck brackets.
             when {
-                // Yellow avatar ring flips INSTANTLY (<50ms) when turn changes -> highest priority!
-                // Prevents stale topClockTicked (from opponent's last second) from delaying our turn by 1.6-2.0s.
-                botYellow >= 2.5f && topYellow < 1.5f -> true
-                topYellow >= 2.5f && botYellow < 1.5f -> false
-                botClockTicked && !topClockTicked -> true
                 topClockTicked && !botClockTicked -> false
-                else -> bracketCells.isNotEmpty()
+                botClockTicked && !topClockTicked -> true
+                bracketCells.isNotEmpty() -> true
+                else -> false
             }
         } else {
             when {
@@ -505,6 +503,12 @@ class MakhosOverlayService : AccessibilityService() {
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape)
         } else {
             stopSpeakingNow()
+            // Clear stale spoken command as soon as turn flips to opponent -> prevents repeating after user moved
+            lastSpokenKey = null
+            lastSpokenText = null
+            lastSpokenMySig = null
+            lastCmdFrom = null
+            lastCmdTo = null
             ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         }
     }
@@ -597,14 +601,14 @@ class MakhosOverlayService : AccessibilityService() {
                             lightInliers++
                         }
                     }
-                                    }
+                }
             }
 
             var diffPairs = 0
             for (ri in 0 until 4) {
                 for (c in 0 until 7) {
                     val a = grid[ri][c]
-                    val b = grid[ri][c + 1]
+                                        val b = grid[ri][c + 1]
                     if (abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) >= 40f) {
                         diffPairs++
                     }
@@ -897,7 +901,7 @@ class MakhosOverlayService : AccessibilityService() {
             val r = k / 8
             val c = k % 8
             if (board[r][c] == MakhosEngine.P_MAN) {
-                                board[r][c] = MakhosEngine.P_KING
+                board[r][c] = MakhosEngine.P_KING
             }
         }
     }
@@ -909,7 +913,7 @@ class MakhosOverlayService : AccessibilityService() {
         // All 3 modes use 100% pure Freed V2 Grandmaster strength (+541 Elo + 4-piece Tablebase)
         // with zero shallow Kotlin overrides, differing cleanly by Freed V2's native BookMode:
         val bookMode = when (currentPlayMode) {
-            MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
+                        MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
             MainActivity.MODE_BALANCED -> "safe"
             else -> "sharp"
         }
@@ -944,7 +948,7 @@ class MakhosOverlayService : AccessibilityService() {
             move = fallback,
             evalCp = fallback.score,
             hasScore = true,
-            isForcedWin = (fallback.score >= 25000)
+            isForcedWin = false
         )
     }
 
@@ -1197,7 +1201,7 @@ class MakhosOverlayService : AccessibilityService() {
     private fun sampleBoardThumb(
         bmp: Bitmap,
         boardLeft: Float,
-                boardTop: Float,
+        boardTop: Float,
         boardW: Float,
         boardH: Float
     ): IntArray {
@@ -1214,7 +1218,7 @@ class MakhosOverlayService : AccessibilityService() {
                 out[idx++] = Color.blue(p)
             }
         }
-        return out
+                return out
     }
 
     private fun hasHeavyCenterOverlay(a: IntArray, b: IntArray): Boolean {
@@ -1344,8 +1348,23 @@ class MakhosOverlayService : AccessibilityService() {
         if (validVotes > 0 && abs(orangeSum - whiteSum) >= 0.05f * validVotes) {
             return orangeSum >= whiteSum
         }
-        // 3) Portrait Bot mode (no green brackets): lock onto our detected side from early game
-        //    so pieces crossing into the opponent's half midgame never flip our color!
+        // 3) Portrait Bot mode (no green brackets):
+        //    - If bottom home rows (6..7) clearly have >= 4 pieces of one color (start of match / rematch),
+        //      ALWAYS trust the live home-row color so switching Orange <-> White on rematch never sticks!
+        //    - Midgame/endgame (< 4 home-row pieces): lock onto lastKnownOrange so pieces crossing halves never flip color.
+        var homeOrange = 0
+        var homeWhite = 0
+        for (r in 6..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                when (detectCellColorVote(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)) {
+                    1 -> homeOrange++
+                    -1 -> homeWhite++
+                }
+            }
+        }
+        if (homeOrange >= 4 && homeWhite == 0) return true
+        if (homeWhite >= 4 && homeOrange == 0) return false
         if (lastKnownOrange != null) return lastKnownOrange!!
         val boardGuess = detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
         if (boardGuess != null) return boardGuess
@@ -1496,14 +1515,15 @@ class MakhosOverlayService : AccessibilityService() {
         0x8B5638, 0x96582D, 0xC57A3E, 0xDA985D, 0xDA995F, 0xD08549, 0xAC6431, 0x925A39,
         0x965A3B, 0x804C2F, 0x844E27, 0xA26535, 0xA66838, 0x94582E, 0x885231, 0x925A3C
     )
-        private val T_OK = intArrayOf(
+
+    private val T_OK = intArrayOf(
         0x926541, 0xA16A3E, 0xB57141, 0xB77242, 0xAA6439, 0xA16542, 0x946742, 0x967449,
         0x9B6F42, 0xA0835E, 0xBF8A5E, 0xBE7C4B, 0xB27D51, 0xBC7849, 0xA3683A, 0x936E44,
         0xB57746, 0xA28B70, 0xC48755, 0xAD8F6E, 0x8F9C8E, 0xB39D80, 0xC4895D, 0xAB6639,
         0xC37A43, 0xA97B54, 0xCB834A, 0xAF8F6D, 0x759A9A, 0x779B9C, 0x9A9989, 0xAD6C46,
         0xB36D39, 0xAB6737, 0xCF854B, 0xC28B5F, 0x9A8871, 0x69878A, 0x648B93, 0x947361,
         0x8B5630, 0x925429, 0xC98048, 0xD09866, 0xBE845A, 0x9F7E64, 0x7E7A73, 0xA4694F,
-        0x7C4E33, 0x6A4026, 0xA65E2F, 0xCC8756, 0xC9885A, 0xBD6E45, 0xAD6241, 0xA25231,
+                0x7C4E33, 0x6A4026, 0xA65E2F, 0xCC8756, 0xC9885A, 0xBD6E45, 0xAD6241, 0xA25231,
         0x8A5737, 0x75472E, 0x784324, 0x9B552E, 0xAF5F38, 0xAB522D, 0x984C29, 0x88492C
     )
 
