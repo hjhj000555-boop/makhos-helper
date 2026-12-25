@@ -46,6 +46,9 @@ object FreedUciEngine {
         val r = reader ?: return
         if (!initialized || process?.isAlive != true) return
         try {
+            while (r.ready()) {
+                r.readLine() ?: break
+            }
             send(w, "ucinewgame")
             send(w, "isready")
             val t0 = System.currentTimeMillis()
@@ -90,8 +93,8 @@ object FreedUciEngine {
         options.clear()
     }
 
-    private fun copyAssetIfPresent(ctx: Context, assetName: String): File? {
-        val out = File(ctx.filesDir, assetName)
+    private fun copyAssetIfPresent(ctx: Context, assetName: String, outName: String = assetName): File? {
+        val out = File(ctx.filesDir, outName)
         if (out.exists() && out.length() > 0L) return out
         return try {
             ctx.assets.open(assetName).use { input ->
@@ -117,7 +120,7 @@ object FreedUciEngine {
             return false
         }
         return try {
-            val bookFile = copyAssetIfPresent(ctx, "freed_book.mkbook.gz")
+            val bookFile = copyAssetIfPresent(ctx, "freed_book.dat", "freed_book.mkbook.gz") ?: copyAssetIfPresent(ctx, "freed_book.mkbook.gz")
             val nnueFile = copyAssetIfPresent(ctx, "freed.nnue")
             val tb4File = copyAssetIfPresent(ctx, "tb4_np80.compact.bin")
 
@@ -198,7 +201,8 @@ object FreedUciEngine {
             initialized = true
             val tags = ArrayList<String>(4)
             tags.add("${threads}T")
-            if (nnueFile != null) tags.add("NNUE")
+            // NNUE weights are compiled directly into libfreed.so (arm64-neon / arm64-dotprod)
+            tags.add("NNUE")
             if (bookFile != null) tags.add("Book")
             if (tb4File != null) tags.add("TB4")
             lastStatusSummary = "Freed V2 พร้อม (${tags.joinToString(" · ")})"
@@ -302,9 +306,10 @@ object FreedUciEngine {
                         val tok = trimmed.substring(mateIdx + 12).trim().split(' ').firstOrNull()
                         tok?.toIntOrNull()?.let { m ->
                             hasScore = true
+                            val isUpper = trimmed.contains(" upperbound")
                             if (m > 0) {
                                 lastScore = 30000 - m.coerceAtMost(500)
-                                isForcedWin = true
+                                isForcedWin = !isUpper
                             } else if (m < 0) {
                                 lastScore = -30000 - m.coerceAtLeast(-500)
                                 isForcedWin = false
@@ -315,10 +320,11 @@ object FreedUciEngine {
                         if (cpIdx >= 0) {
                             val tok = trimmed.substring(cpIdx + 10).trim().split(' ').firstOrNull()
                             tok?.toIntOrNull()?.let { cp ->
+                                val isUpper = trimmed.contains(" upperbound")
                                 lastScore = cp
                                 hasScore = true
-                                // Freed V2 reports >= 20000 cp for proven TB / mate-band forced wins
-                                isForcedWin = (cp >= 20000)
+                                // Proven forced win / TB win band only (0% draw or loss chance)
+                                isForcedWin = (!isUpper && cp >= 25000)
                             }
                         }
                     }
