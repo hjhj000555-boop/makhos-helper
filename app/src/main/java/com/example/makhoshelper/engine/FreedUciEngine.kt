@@ -1,6 +1,7 @@
 package com.example.makhoshelper.engine
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedReader
 import java.io.BufferedWriter
@@ -8,12 +9,15 @@ import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
 object FreedUciEngine {
     private const val TAG = "FreedUci"
+    private const val EOF_SENTINEL = "__FREED_EOF__"
 
     data class SearchResult(
         val move: MakhosEngine.Move,
@@ -22,13 +26,18 @@ object FreedUciEngine {
     )
 
     @Volatile private var appContext: Context? = null
-    private var process: Process? = null
-    private var writer: BufferedWriter? = null
-    private var reader: BufferedReader? = null
-    private var initialized = false
+    @Volatile private var process: Process? = null
+    @Volatile private var writer: BufferedWriter? = null
+    private var lineQueue: LinkedBlockingQueue<String>? = null
+    private var readerThread: Thread? = null
+    @Volatile private var initialized = false
+    @Volatile private var searching = false
     private val options = HashSet<String>()
     @Volatile private var currentBookMode = "sharp"
     @Volatile private var lastStatusSummary = "กำลังเตรียม Freed V2..."
+    @Volatile private var lastStartFailAtMs = 0L
+    private val booting = AtomicBoolean(false)
+    private val latestReq = AtomicInteger(0)
     private val stopWatchdog = Executors.newSingleThreadScheduledExecutor()
 
     fun init(context: Context) {
@@ -37,36 +46,68 @@ object FreedUciEngine {
 
     fun getStatusSummary(): String = lastStatusSummary
 
-    @Synchronized
     fun isReady(): Boolean = initialized && process?.isAlive == true
+
+    fun stopSearch() {
+        if (!searching) return
+        val w = writer ?: return
+        try {
+            send(w, "stop")
+        } catch (_: Exception) { }
+    }
 
     @Synchronized
     fun warmup(): Boolean {
         return ensureStarted()
     }
 
-    @Synchronized
-    fun newGame() {
-        val w = writer ?: return
-        val r = reader ?: return
-        if (!initialized || process?.isAlive != true) return
-        try {
-            while (r.ready()) {
-                r.readLine() ?: break
-            }
-            send(w, "ucinewgame")
-            send(w, "isready")
-            val t0 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - t0 < 2000L) {
-                val line = r.readLine() ?: break
-                if (line.trim() == "readyok") break
-            }
+    private fun appLastUpdateTime(ctx: Context): Long {
+        return try {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime
         } catch (_: Exception) {
-            shutdown()
+            0L
         }
     }
 
-    @Synchronized
+    private fun pollLine(q: LinkedBlockingQueue<String>, deadlineElapsedMs: Long): String? {
+        val rem = deadlineElapsedMs - SystemClock.elapsedRealtime()
+        if (rem <= 0L) return null
+        val line = try {
+            q.poll(rem, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        }
+        return if (line == null || line == EOF_SENTINEL) null else line
+    }
+
+    fun newGame() {
+        latestReq.incrementAndGet()
+        stopSearch()
+        var needsReboot = false
+        synchronized(this) {
+            val w = writer ?: return
+            val q = lineQueue ?: return
+            if (!initialized || process?.isAlive != true) return
+            try {
+                q.clear()
+                send(w, "ucinewgame")
+                send(w, "isready")
+                val deadline = SystemClock.elapsedRealtime() + 2000L
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    val line = pollLine(q, deadline) ?: break
+                    if (line.trim() == "readyok") return
+                }
+                shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
+                needsReboot = true
+            } catch (_: Exception) {
+                shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
+                needsReboot = true
+            }
+        }
+        if (needsReboot) rebootInBackground()
+    }
+
     fun setBookMode(mode: String) {
         val clean = when (mode) {
             "safe", "sharp", "sharp-varied" -> mode
@@ -74,39 +115,69 @@ object FreedUciEngine {
         }
         if (clean == currentBookMode) return
         currentBookMode = clean
-        val w = writer ?: return
-        if (initialized && process?.isAlive == true) {
-            try {
-                setOpt(w, "BookMode", clean)
-            } catch (_: Exception) { }
+        synchronized(this) {
+            val w = writer ?: return
+            if (initialized && process?.isAlive == true) {
+                try {
+                    setOpt(w, "BookMode", clean)
+                } catch (_: Exception) { }
+            }
         }
     }
 
-    @Synchronized
     fun shutdown() {
+        latestReq.incrementAndGet()
+        stopSearch()
+        synchronized(this) {
+            shutdownLocked("Freed V2 หยุดทำงาน")
+        }
+    }
+
+    private fun shutdownLocked(statusOnShutdown: String? = null) {
+        initialized = false
+        searching = false
+        if (statusOnShutdown != null && lastStatusSummary.startsWith("Freed V2 พร้อม")) {
+            lastStatusSummary = statusOnShutdown
+        }
         try {
-            writer?.write("quit\n")
-            writer?.flush()
-        } catch (_: Exception) {}
+            writer?.let { send(it, "quit") }
+        } catch (_: Exception) { }
         try {
-            process?.destroy()
-        } catch (_: Exception) {}
+            process?.destroyForcibly()
+        } catch (_: Exception) { }
+        try {
+            readerThread?.interrupt()
+        } catch (_: Exception) { }
         process = null
         writer = null
-        reader = null
-        initialized = false
+        lineQueue = null
+        readerThread = null
         options.clear()
     }
 
     private fun copyAssetIfPresent(ctx: Context, assetName: String, outName: String = assetName): File? {
         val out = File(ctx.filesDir, outName)
-        if (out.exists() && out.length() > 0L) return out
+        val appUpdated = appLastUpdateTime(ctx)
+        if (out.exists() && out.length() > 0L && (appUpdated == 0L || out.lastModified() >= appUpdated)) {
+            return out
+        }
+        val tmp = File(ctx.filesDir, "$outName.tmp")
         return try {
             ctx.assets.open(assetName).use { input ->
-                out.outputStream().use { output -> input.copyTo(output) }
+                tmp.outputStream().buffered().use { output -> input.copyTo(output) }
             }
-            if (out.length() > 0L) out else null
+            if (tmp.length() > 0L) {
+                if (out.exists()) out.delete()
+                if (tmp.renameTo(out)) out else {
+                    tmp.delete()
+                    null
+                }
+            } else {
+                tmp.delete()
+                null
+            }
         } catch (_: Exception) {
+            try { tmp.delete() } catch (_: Exception) { }
             null
         }
     }
@@ -120,12 +191,20 @@ object FreedUciEngine {
     ): File? {
         val dir = File(ctx.filesDir, dirName)
         val marker = File(dir, markerName)
-        if (marker.exists() && dir.listFiles()?.any { it.name.startsWith("tbc_") && it.name.endsWith(".bin") } == true) {
-            return dir
+        val appUpdated = appLastUpdateTime(ctx)
+        if (marker.exists() && (appUpdated == 0L || marker.lastModified() >= appUpdated)) {
+            val cachedCount = dir.listFiles()?.count {
+                it.name.startsWith("tbc_") && it.name.endsWith(".bin")
+            } ?: 0
+            val markerText = try { marker.readText().trim() } catch (_: Exception) { "" }
+            if (cachedCount >= minFiles && markerText == "ok:$cachedCount") {
+                return dir
+            }
         }
         return try {
             ctx.assets.open(assetName).use { raw ->
-                if (!dir.exists()) dir.mkdirs()
+                dir.deleteRecursively()
+                dir.mkdirs()
                 ZipInputStream(raw.buffered()).use { zis ->
                     val buf = ByteArray(131072)
                     var count = 0
@@ -134,13 +213,16 @@ object FreedUciEngine {
                         val name = File(entry.name).name
                         if (!entry.isDirectory && name.startsWith("tbc_") && name.endsWith(".bin")) {
                             val outFile = File(dir, name)
-                            outFile.outputStream().buffered().use { out ->
+                            val tmpFile = File(dir, "$name.tmp")
+                            tmpFile.outputStream().buffered().use { out ->
                                 while (true) {
                                     val n = zis.read(buf)
                                     if (n <= 0) break
                                     out.write(buf, 0, n)
                                 }
                             }
+                            if (outFile.exists()) outFile.delete()
+                            check(tmpFile.renameTo(outFile)) { "rename $name failed" }
                             count++
                         }
                         zis.closeEntry()
@@ -149,12 +231,14 @@ object FreedUciEngine {
                         marker.writeText("ok:$count")
                         dir
                     } else {
+                        dir.deleteRecursively()
                         null
                     }
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "$assetName not available or extract failed", e)
+            try { dir.deleteRecursively() } catch (_: Exception) { }
             null
         }
     }
@@ -174,21 +258,25 @@ object FreedUciEngine {
 
     private fun ensureStarted(): Boolean {
         if (initialized && process?.isAlive == true) return true
-        shutdown()
+        val now = SystemClock.elapsedRealtime()
+        if (lastStartFailAtMs > 0L && now - lastStartFailAtMs < 10_000L) {
+            return false
+        }
+        shutdownLocked()
         val ctx = appContext ?: run {
             lastStatusSummary = "Freed ยังไม่ถูก init"
             return false
         }
         val bin = File(ctx.applicationInfo.nativeLibraryDir, "libfreed.so")
         if (!bin.exists()) {
+            lastStartFailAtMs = now
             lastStatusSummary = "ไม่พบ libfreed.so (ใช้เอนจินสำรอง)"
             Log.w(TAG, "libfreed.so not found at ${bin.absolutePath}")
             return false
         }
         return try {
-            val bookFile = copyAssetIfPresent(ctx, "freed_book.dat", "freed_book.mkbook.gz")
-                ?: copyAssetIfPresent(ctx, "freed_book.mkbook.gz")
-            val nnueFile = copyAssetIfPresent(ctx, "freed.nnue")
+            val bookFile = copyAssetIfPresent(ctx, "freed_book.dat", "freed_book_v2.mkbook.gz")
+                ?: copyAssetIfPresent(ctx, "freed_book.mkbook.gz", "freed_book_v2.mkbook.gz")
             val tbInfo = extractTbDirIfPresent(ctx)
 
             // Tables are pre-verified with FNV-1a during build; --skip-tb-verify enables instant mmap startup
@@ -198,17 +286,33 @@ object FreedUciEngine {
             val p = pb.start()
             val w = BufferedWriter(OutputStreamWriter(p.outputStream))
             val r = BufferedReader(InputStreamReader(p.inputStream))
+            val q = LinkedBlockingQueue<String>()
+            val rt = Thread({
+                try {
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        q.offer(line)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    q.offer(EOF_SENTINEL)
+                }
+            }, "FreedUciReader").apply {
+                isDaemon = true
+                start()
+            }
 
             process = p
             writer = w
-            reader = r
+            lineQueue = q
+            readerThread = rt
             options.clear()
 
             send(w, "uci")
             var gotUciOk = false
-            val t0 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - t0 < 5000L) {
-                val line = r.readLine() ?: break
+            val uciDeadline = SystemClock.elapsedRealtime() + 5000L
+            while (SystemClock.elapsedRealtime() < uciDeadline) {
+                val line = pollLine(q, uciDeadline) ?: break
                 if (line.startsWith("option name ")) {
                     val rest = line.removePrefix("option name ")
                     val idx = rest.indexOf(" type ")
@@ -220,39 +324,35 @@ object FreedUciEngine {
                 }
             }
             if (!gotUciOk) {
+                lastStartFailAtMs = SystemClock.elapsedRealtime()
                 lastStatusSummary = "Freed V2 ไม่ตอบ uciok (ใช้เอนจินสำรอง)"
-                shutdown()
+                shutdownLocked()
                 return false
             }
-
-            // Optimal mobile big.LITTLE threading: 2 big-core threads prevents little-core tail-latency
-            // stalls in Lazy SMP pool_done_cv & thermal throttling, while 64 MB Hash avoids Android LMK.
+                        // 2 threads avoids tail-latency stalls across Android big.LITTLE cores, and 64 MB Hash avoids LMK.
             val cores = Runtime.getRuntime().availableProcessors()
             val threads = cores.coerceIn(1, 2)
             setOpt(w, "Threads", threads.toString())
             setOpt(w, "Hash", "64")
-            if (bookFile != null) {
+            if (options.contains("Rules")) {
+                setOpt(w, "Rules", "invincible2")
+            }
+            val bookEnabled = bookFile != null && (options.isEmpty() || options.contains("BookFile"))
+            if (bookEnabled && bookFile != null) {
                 setOpt(w, "BookFile", bookFile.absolutePath)
                 setOpt(w, "BookMode", currentBookMode)
                 setOpt(w, "OwnBook", "true")
             }
-            if (nnueFile != null) {
-                for (opt in listOf("NnueFile", "EvalFile", "NNUEFile", "UseNNUE")) {
-                    if (options.contains(opt)) {
-                        setOpt(w, opt, if (opt == "UseNNUE") "true" else nnueFile.absolutePath)
-                    }
-                }
-            }
             if (tbInfo != null && options.contains("ClocklessTbDir")) {
-                setOpt(w, "Rules", "invincible2")
                 setOpt(w, "ClocklessTbDir", tbInfo.first.absolutePath)
             }
-                        send(w, "isready")
+
+            send(w, "isready")
             var gotReady = false
             var tbVerifiedReady = false
-            val t1 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - t1 < 25000L) {
-                val line = r.readLine() ?: break
+            val readyDeadline = SystemClock.elapsedRealtime() + 25000L
+            while (SystemClock.elapsedRealtime() < readyDeadline) {
+                val line = pollLine(q, readyDeadline) ?: break
                 val trimmed = line.trim()
                 if (trimmed.contains("clockless TB") && trimmed.contains("ready")) {
                     tbVerifiedReady = true
@@ -263,24 +363,27 @@ object FreedUciEngine {
                 }
             }
             if (!gotReady) {
+                lastStartFailAtMs = SystemClock.elapsedRealtime()
                 lastStatusSummary = "Freed V2 ไม่ตอบ readyok (ใช้เอนจินสำรอง)"
-                shutdown()
+                shutdownLocked()
                 return false
             }
+            lastStartFailAtMs = 0L
             initialized = true
             val tags = ArrayList<String>(4)
             tags.add("${threads}T")
             // NNUE weights are compiled directly into libfreed.so (arm64-neon / arm64-dotprod)
             tags.add("NNUE")
-            if (bookFile != null) tags.add("Book")
+            if (bookEnabled) tags.add("Book")
             if (tbVerifiedReady && tbInfo != null) tags.add(tbInfo.second)
             lastStatusSummary = "Freed V2 พร้อม (${tags.joinToString(" · ")})"
             Log.i(TAG, lastStatusSummary)
             true
         } catch (e: Exception) {
+            lastStartFailAtMs = SystemClock.elapsedRealtime()
             lastStatusSummary = "Freed V2 เริ่มไม่สำเร็จ (ใช้เอนจินสำรอง)"
             Log.e(TAG, "Failed to start Freed UCI", e)
-            shutdown()
+            shutdownLocked()
             false
         }
     }
@@ -332,128 +435,170 @@ object FreedUciEngine {
         return r to c
     }
 
-    @Synchronized
+    private fun rebootInBackground() {
+        if (!booting.compareAndSet(false, true)) return
+        Thread({
+            try {
+                warmup()
+            } finally {
+                booting.set(false)
+            }
+        }, "FreedUciReboot").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     fun findBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 1200L): MakhosEngine.Move? {
         return searchBestMove(board, isPlayerTurn, moveTimeMs)?.move
     }
 
-    @Synchronized
     fun searchBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 1200L): SearchResult? {
-        val first = runSearchOnce(board, isPlayerTurn, moveTimeMs)
-        if (first != null) return first
-        // If subprocess died mid-game, restart once cleanly instead of dropping to weak fallback
-        if (process?.isAlive != true) {
-            shutdown()
-            return runSearchOnce(board, isPlayerTurn, moveTimeMs)
+        val snap = Array(8) { board[it].copyOf() }
+        if (!isReady()) {
+            rebootInBackground()
+            return null
         }
-        return null
+        val id = latestReq.incrementAndGet()
+        stopSearch()
+        return synchronized(this) {
+            val result =
+                if (id == latestReq.get() && isReady()) {
+                    runSearchOnce(snap, isPlayerTurn, moveTimeMs, id)
+                } else {
+                    null
+                }
+            if (id == latestReq.get() && !isReady()) rebootInBackground()
+            result?.takeIf { id == latestReq.get() }
+        }
     }
 
-    private fun runSearchOnce(board: Array<IntArray>, isPlayerTurn: Boolean, moveTimeMs: Long): SearchResult? {
-        if (!ensureStarted()) return null
+    private fun runSearchOnce(
+        board: Array<IntArray>,
+        isPlayerTurn: Boolean,
+        moveTimeMs: Long,
+        reqId: Int
+    ): SearchResult? {
+        if (!isReady()) return null
         val w = writer ?: return null
-        val r = reader ?: return null
+        val q = lineQueue ?: return null
         return try {
             // Drain any stale buffered lines so we never read a previous search's bestmove
-            while (r.ready()) {
-                r.readLine() ?: break
-            }
+            q.clear()
 
             val fen = buildFen(board, isPlayerTurn)
             send(w, "position fen $fen")
+            searching = true
             send(w, "go movetime $moveTimeMs")
+            if (reqId != latestReq.get()) {
+                send(w, "stop")
+            }
 
-            // Hard watchdogs: send UCI 'stop' if search exceeds budget by >180ms, and kill a truly hung
-            // subprocess at +1400ms so blocking readLine() can NEVER freeze a turn for 8-12 seconds.
+            // Hard watchdog: send UCI 'stop' if search exceeds budget by >180ms; guard with synchronized(w)
+            // so a late watchdog can never send 'stop' into a subsequent search.
             val finished = AtomicBoolean(false)
             val stopFuture = stopWatchdog.schedule({
-                if (!finished.get()) {
-                    try {
-                        synchronized(w) {
+                try {
+                    synchronized(w) {
+                        if (!finished.get()) {
                             w.write("stop\n")
                             w.flush()
                         }
-                    } catch (_: Exception) { }
-                }
+                    }
+                } catch (_: Exception) { }
             }, moveTimeMs + 180L, TimeUnit.MILLISECONDS)
-            val killFuture = stopWatchdog.schedule({
-                if (!finished.get()) {
-                    try {
-                        process?.destroy()
-                    } catch (_: Exception) { }
-                }
-            }, moveTimeMs + 1400L, TimeUnit.MILLISECONDS)
 
+            var gotReply = false
             var bestMoveToken: String? = null
             var lastScore = 0
             var hasScore = false
-            var isForcedWin = false
-            val deadline = System.currentTimeMillis() + moveTimeMs + 1500L
+            var cpForcedWin = false
+            var wdlForcedWin: Boolean? = null
+            val deadline = SystemClock.elapsedRealtime() + moveTimeMs + 1400L
             try {
-            while (System.currentTimeMillis() < deadline) {
-                val line = r.readLine() ?: break
-                val trimmed = line.trim()
-                if (trimmed.startsWith("info ")) {
-                    val mateIdx = trimmed.indexOf(" score mate ")
-                    if (mateIdx >= 0) {
-                        val tok = trimmed.substring(mateIdx + 12).trim().split(' ').firstOrNull()
-                        tok?.toIntOrNull()?.let { m ->
-                            hasScore = true
-                            val isUpper = trimmed.contains(" upperbound")
-                            if (m > 0) {
-                                lastScore = 30000 - m.coerceAtMost(500)
-                                isForcedWin = !isUpper
-                            } else if (m < 0) {
-                                lastScore = -30000 - m.coerceAtLeast(-500)
-                                isForcedWin = false
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    val line = pollLine(q, deadline) ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("info ")) {
+                        val isBound = trimmed.contains(" upperbound") || trimmed.contains(" lowerbound")
+                        val mateIdx = trimmed.indexOf(" score mate ")
+                        if (mateIdx >= 0) {
+                            if (!isBound) {
+                                val tok = trimmed.substring(mateIdx + 12).trim().split(' ').firstOrNull()
+                                tok?.toIntOrNull()?.let { m ->
+                                    hasScore = true
+                                    if (m > 0) {
+                                        lastScore = 500000 - m.coerceAtMost(500)
+                                        cpForcedWin = true
+                                    } else if (m < 0) {
+                                        lastScore = -500000 - m.coerceAtLeast(-500)
+                                        cpForcedWin = false
+                                    }
+                                }
+                            }
+                        } else if (trimmed.startsWith("info string wdl ")) {
+                            val wdl = trimmed.removePrefix("info string wdl ").trim()
+                            when (wdl) {
+                                "WIN" -> {
+                                    hasScore = true
+                                    wdlForcedWin = true
+                                }
+                                "DRAW", "LOSS" -> {
+                                    wdlForcedWin = false
+                                }
+                            }
+                        } else if (!isBound) {
+                            val cpIdx = trimmed.indexOf(" score cp ")
+                            if (cpIdx >= 0) {
+                                val tok = trimmed.substring(cpIdx + 10).trim().split(' ').firstOrNull()
+                                tok?.toIntOrNull()?.let { cp ->
+                                    lastScore = cp
+                                    hasScore = true
+                                    // Freed V2 official proven-win band (freed_uci.c: score >= 400000 == WDL WIN)
+                                    cpForcedWin = (cp >= 400000)
+                                }
                             }
                         }
-                    } else if (trimmed.startsWith("info string wdl ")) {
-                        val wdl = trimmed.removePrefix("info string wdl ").trim()
-                        when (wdl) {
-                            "WIN" -> {
-                                hasScore = true
-                                isForcedWin = true
-                            }
-                            "DRAW", "LOSS", "UNKNOWN" -> {
-                                isForcedWin = false
-                            }
+                    } else if (trimmed.startsWith("bestmove ")) {
+                        gotReply = true
+                        val tok = trimmed.removePrefix("bestmove ").trim().split(' ').firstOrNull()
+                        if (!tok.isNullOrEmpty() && tok != "(none)" && tok != "none") {
+                            bestMoveToken = tok
                         }
-                    } else {
-                        val cpIdx = trimmed.indexOf(" score cp ")
-                        if (cpIdx >= 0) {
-                            val tok = trimmed.substring(cpIdx + 10).trim().split(' ').firstOrNull()
-                            tok?.toIntOrNull()?.let { cp ->
-                                val isUpper = trimmed.contains(" upperbound")
-                                lastScore = cp
-                                hasScore = true
-                                // Freed V2 official proven-win band (freed_uci.c: score >= 400000 == WDL WIN)
-                                isForcedWin = (!isUpper && cp >= 400000)
-                            }
-                        }
+                        break
                     }
-                } else if (trimmed.startsWith("bestmove ")) {
-                    val tok = trimmed.removePrefix("bestmove ").trim().split(' ').firstOrNull()
-                    if (!tok.isNullOrEmpty() && tok != "(none)" && tok != "none") {
-                        bestMoveToken = tok
-                    }
-                    break
                 }
-            }
-
             } finally {
-                finished.set(true)
+                searching = false
+                synchronized(w) {
+                    finished.set(true)
+                }
                 stopFuture.cancel(false)
-                killFuture.cancel(false)
             }
 
+            if (!gotReply) {
+                // Timed out or desynced: kill process cleanly so next turn starts fresh
+                shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
+                return null
+            }
+            if (reqId != latestReq.get()) return null
             val tok = bestMoveToken ?: return null
+            val isForcedWin = wdlForcedWin ?: cpForcedWin
+            val finalScore = if (wdlForcedWin == true) maxOf(lastScore, 400000) else lastScore
+
             val isCapture = tok.contains('x') || tok.contains('X')
-            val parts = tok.split('-', 'x', 'X').mapNotNull { it.toIntOrNull() }
-            if (parts.size < 2 || parts.any { it !in 1..32 }) return null
+            val rawParts = tok.split('-', 'x', 'X')
+            val parts = rawParts.mapNotNull { it.toIntOrNull() }
+            if (parts.size != rawParts.size || parts.size < 2 || parts.any { it !in 1..32 }) {
+                Log.w(TAG, "Freed malformed bestmove '$tok' for fen=$fen")
+                return null
+            }
 
             val path = parts.map { sqToRC(it) }
-            val captures = ArrayList<Pair<Int, Int>>()
+            val fromSq = path.first()
+            val toSq = path.last()
+            val parsedCaptures = ArrayList<Pair<Int, Int>>()
+            val capturedSet = HashSet<Pair<Int, Int>>()
             if (isCapture) {
                 for (i in 0 until path.size - 1) {
                     val (r1, c1) = path[i]
@@ -463,8 +608,10 @@ object FreedUciEngine {
                     var cr = r1 + dr
                     var cc = c1 + dc
                     while (cr != r2 && cc != c2) {
-                        if (board[cr][cc] != MakhosEngine.EMPTY) {
-                            captures.add(cr to cc)
+                        val cur = cr to cc
+                        if (cur != fromSq && !capturedSet.contains(cur) && board[cr][cc] != MakhosEngine.EMPTY) {
+                            parsedCaptures.add(cur)
+                            capturedSet.add(cur)
                             break
                         }
                         cr += dr
@@ -472,19 +619,43 @@ object FreedUciEngine {
                     }
                 }
             }
+
+            // Cross-check against legal moves so short multi-capture tokens or desynced moves never slip through
+            val legalMoves = MakhosEngine.getLegalMoves(board, isPlayerTurn)
+            val candidates = legalMoves.filter {
+                it.fromRow == fromSq.first && it.fromCol == fromSq.second &&
+                    it.toRow == toSq.first && it.toCol == toSq.second
+            }
+            val matched = when {
+                candidates.isEmpty() -> {
+                    Log.w(TAG, "Freed illegal bestmove '$tok' for fen=$fen")
+                    return null
+                }
+                candidates.size == 1 -> candidates[0]
+                else -> {
+                    val parsedSet = parsedCaptures.toSet()
+                    candidates.firstOrNull { it.captures.toSet() == parsedSet }
+                        ?: run {
+                            Log.w(TAG, "Freed ambiguous bestmove '$tok' for fen=$fen")
+                            return null
+                        }
+                }
+            }
+
+            val fullPath = matched.captures.isEmpty() || path.size == matched.captures.size + 1
             val move = MakhosEngine.Move(
-                fromRow = path.first().first,
-                fromCol = path.first().second,
-                toRow = path.last().first,
-                toCol = path.last().second,
-                captures = captures,
-                score = lastScore,
-                path = path
+                fromRow = matched.fromRow,
+                fromCol = matched.fromCol,
+                toRow = matched.toRow,
+                toCol = matched.toCol,
+                captures = matched.captures,
+                score = finalScore,
+                path = if (fullPath) path else matched.path
             )
             SearchResult(move = move, hasScore = hasScore, isForcedWin = isForcedWin)
         } catch (e: Exception) {
             Log.e(TAG, "Freed UCI search error", e)
-            shutdown()
+            shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
             null
         }
     }
