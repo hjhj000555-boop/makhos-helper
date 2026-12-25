@@ -99,17 +99,23 @@ jobs:
 
           assets_dir = Path("app/src/main/assets")
           tmp_dir = Path("/tmp/freed_rel")
-          headers = {"User-Agent": "makhos-helper-ci"}
+          pub_headers = {"User-Agent": "makhos-helper-ci"}
+          api_headers = {"User-Agent": "makhos-helper-ci", "Accept": "application/vnd.github+json"}
           token = os.environ.get("GH_TOKEN", "")
           if token:
-              headers["Authorization"] = f"Bearer {token}"
+              api_headers["Authorization"] = f"Bearer {token}"
 
           def download(url, dest):
               print(f"Downloading {url} -> {dest}")
-              req = urllib.request.Request(url, headers=headers)
+              # Never attach GitHub Bearer token to public release asset CDN redirects
+              req = urllib.request.Request(url, headers=pub_headers)
               with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
                   shutil.copyfileobj(resp, f)
-              print(f"  Saved {dest} ({dest.stat().st_size:,} bytes)")
+              size = dest.stat().st_size
+              print(f"  Saved {dest} ({size:,} bytes)")
+              if size == 0:
+                  dest.unlink(missing_ok=True)
+                  raise RuntimeError(f"Empty download: {url}")
 
           # 1) Check cloned /tmp/Freed repo first for any bundled .nnue or .mkbook.gz
           for root_file in Path("/tmp/Freed").rglob("*"):
@@ -123,13 +129,17 @@ jobs:
                   shutil.copy2(root_file, assets_dir / "freed_book.mkbook.gz")
                   print(f"Copied Book from repo: {root_file}")
 
-          # 2) Query GitHub Releases API to find exact asset URLs (never fails on renamed files!)
-          req = urllib.request.Request(
-              "https://api.github.com/repos/1112eee2/Freed/releases?per_page=20",
-              headers=headers,
-          )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              releases = json.loads(resp.read().decode("utf-8"))
+          # 2) Query GitHub Releases API (with automatic public fallback if token lacks scope)
+          releases = []
+          api_url = "https://api.github.com/repos/1112eee2/Freed/releases?per_page=20"
+          for hdrs in (api_headers, pub_headers):
+              try:
+                  req = urllib.request.Request(api_url, headers=hdrs)
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      releases = json.loads(resp.read().decode("utf-8"))
+                  break
+              except Exception as exc:
+                  print(f"API query attempt failed: {exc}")
 
           book_url = None
           tb4_url = None
@@ -152,12 +162,24 @@ jobs:
                   if low.endswith(".zip") and ("universal" in low or "freed" in low):
                       zip_urls.append((name, url))
 
-          if book_url and not (assets_dir / "freed_book.mkbook.gz").exists():
-              download(book_url, assets_dir / "freed_book.mkbook.gz")
-          if tb4_url and not (assets_dir / "tb4_np80.compact.bin").exists():
-              download(tb4_url, assets_dir / "tb4_np80.compact.bin")
-          if nnue_url and not (assets_dir / "freed.nnue").exists():
-              download(nnue_url, assets_dir / "freed.nnue")
+          # Direct URL fallbacks in case API rate limit or empty list occurs
+          if book_url is None:
+              book_url = "https://github.com/1112eee2/Freed/releases/download/v2.0.0/Freed-v2.0.0-doe-opening-book.mkbook.gz"
+          if tb4_url is None:
+              tb4_url = "https://github.com/1112eee2/Freed/releases/download/v1.0.0/tb4_np80.compact.bin"
+          if not zip_urls:
+              zip_urls.append(("Freed-v2.0.0-win-x64-universal.zip", "https://github.com/1112eee2/Freed/releases/download/v2.0.0/Freed-v2.0.0-win-x64-universal.zip"))
+
+          for label, url, dest in (
+              ("Book", book_url, assets_dir / "freed_book.mkbook.gz"),
+              ("TB4", tb4_url, assets_dir / "tb4_np80.compact.bin"),
+              ("NNUE", nnue_url, assets_dir / "freed.nnue"),
+          ):
+              if url and not dest.exists():
+                  try:
+                      download(url, dest)
+                  except Exception as exc:
+                      print(f"{label} download skipped ({url}): {exc}")
 
           # 3) If NNUE or Book is inside a release zip, extract it automatically
           if not (assets_dir / "freed.nnue").exists() or not (assets_dir / "freed_book.mkbook.gz").exists():
@@ -176,8 +198,8 @@ jobs:
                                   with zf.open(member) as src, open(assets_dir / "freed_book.mkbook.gz", "wb") as dst:
                                       shutil.copyfileobj(src, dst)
                                   print(f"Extracted Book from {zname}: {member}")
-                  except Exception as e:
-                      print(f"Zip inspect skipped ({zname}): {e}")
+                  except Exception as exc:
+                      print(f"Zip inspect skipped for {zname}: {exc}")
           PYEOF
           ls -lh app/src/main/assets/ app/src/main/jniLibs/arm64-v8a/
 
