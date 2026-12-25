@@ -66,6 +66,7 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastSpokenMySig: String? = null
     private var lastPonderKey: String? = null
     @Volatile private var isSpeaking = false
+    private var oppTurnStreak = 0
 
     private val pollRunnable = Runnable { pollOnce() }
 
@@ -303,11 +304,11 @@ class MakhosOverlayService : AccessibilityService() {
         prevBotClockThumb = null
         prevTopClockThumb = null
         lastKnownOrange = null
-                lastSpokenKey = null
+        lastSpokenKey = null
         lastSpokenText = null
         lastSpokenAtMs = 0L
         lastMyCount = 0
-        lastOppCount = 0
+                lastOppCount = 0
         lastCmdFrom = null
         lastCmdTo = null
         waitingOppBoardSig = null
@@ -323,6 +324,7 @@ class MakhosOverlayService : AccessibilityService() {
         lastSpokenMySig = null
         lastPonderKey = null
         isSpeaking = false
+        oppTurnStreak = 0
     }
 
     private fun showToast(msg: String) {
@@ -442,6 +444,7 @@ class MakhosOverlayService : AccessibilityService() {
             prevMyCoords = null
             lastSpokenMySig = null
             lastPonderKey = null
+            oppTurnStreak = 0
             stopSpeakingNow()
             return
         }
@@ -500,15 +503,20 @@ class MakhosOverlayService : AccessibilityService() {
 
         val now = System.currentTimeMillis()
         if (isOurTurn) {
+            oppTurnStreak = 0
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape)
         } else {
             stopSpeakingNow()
-            // Clear stale spoken command as soon as turn flips to opponent -> prevents repeating after user moved
-            lastSpokenKey = null
-            lastSpokenText = null
-            lastSpokenMySig = null
-            lastCmdFrom = null
-            lastCmdTo = null
+            oppTurnStreak++
+            // Only clear spoken command after 2 consecutive opponent-turn frames so 1-frame tap/flicker
+            // never wipes lastSpokenKey and never triggers a different move mid-turn!
+            if (oppTurnStreak >= 2) {
+                lastSpokenKey = null
+                lastSpokenText = null
+                lastSpokenMySig = null
+                lastCmdFrom = null
+                lastCmdTo = null
+            }
             ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         }
     }
@@ -608,9 +616,9 @@ class MakhosOverlayService : AccessibilityService() {
             for (ri in 0 until 4) {
                 for (c in 0 until 7) {
                     val a = grid[ri][c]
-                                        val b = grid[ri][c + 1]
+                    val b = grid[ri][c + 1]
                     if (abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) >= 40f) {
-                        diffPairs++
+                                            diffPairs++
                     }
                 }
             }
@@ -913,14 +921,14 @@ class MakhosOverlayService : AccessibilityService() {
         // All 3 modes use 100% pure Freed V2 Grandmaster strength (+541 Elo + 4-piece Tablebase)
         // with zero shallow Kotlin overrides, differing cleanly by Freed V2's native BookMode:
         val bookMode = when (currentPlayMode) {
-                        MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
+            MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
             MainActivity.MODE_BALANCED -> "safe"
             else -> "sharp"
         }
         FreedUciEngine.setBookMode(bookMode)
 
         // Tuned for fast, crisp mobile response with pre-warmed 64MB Hash from opponent-turn pondering:
-        val timeMs = if (isMaxSpeed) {
+                val timeMs = if (isMaxSpeed) {
             when {
                 pieceCount <= 4 -> 550L   // 4-piece Tablebase solves instantly
                 pieceCount <= 6 -> 1100L
@@ -1218,7 +1226,7 @@ class MakhosOverlayService : AccessibilityService() {
                 out[idx++] = Color.blue(p)
             }
         }
-                return out
+        return out
     }
 
     private fun hasHeavyCenterOverlay(a: IntArray, b: IntArray): Boolean {
@@ -1230,7 +1238,7 @@ class MakhosOverlayService : AccessibilityService() {
         var centerChanged = 0
         for (gy in 0 until size) {
             val inCenterY = gy in 12..35
-            for (gx in 0 until size) {
+                        for (gx in 0 until size) {
                 val idx = (gy * size + gx) * 3
                 val dr = abs(a[idx] - b[idx])
                 val dg = abs(a[idx + 1] - b[idx + 1])
@@ -1523,7 +1531,7 @@ class MakhosOverlayService : AccessibilityService() {
         0xC37A43, 0xA97B54, 0xCB834A, 0xAF8F6D, 0x759A9A, 0x779B9C, 0x9A9989, 0xAD6C46,
         0xB36D39, 0xAB6737, 0xCF854B, 0xC28B5F, 0x9A8871, 0x69878A, 0x648B93, 0x947361,
         0x8B5630, 0x925429, 0xC98048, 0xD09866, 0xBE845A, 0x9F7E64, 0x7E7A73, 0xA4694F,
-                0x7C4E33, 0x6A4026, 0xA65E2F, 0xCC8756, 0xC9885A, 0xBD6E45, 0xAD6241, 0xA25231,
+        0x7C4E33, 0x6A4026, 0xA65E2F, 0xCC8756, 0xC9885A, 0xBD6E45, 0xAD6241, 0xA25231,
         0x8A5737, 0x75472E, 0x784324, 0x9B552E, 0xAF5F38, 0xAB522D, 0x984C29, 0x88492C
     )
 
@@ -1540,7 +1548,7 @@ class MakhosOverlayService : AccessibilityService() {
 
     private val T_WK = intArrayOf(
         0x956042, 0x705A48, 0x5B584C, 0x494A3C, 0x423F35, 0x605645, 0x8A694E, 0xA37C54,
-        0x6F5746, 0x646257, 0x4E4E43, 0x57564C, 0x64645A, 0x75756C, 0x7E786D, 0x837058,
+                0x6F5746, 0x646257, 0x4E4E43, 0x57564C, 0x64645A, 0x75756C, 0x7E786D, 0x837058,
         0x6A665A, 0x4F4F46, 0x605F56, 0x71716A, 0x82827A, 0x8C8C83, 0x9A9A92, 0x97968C,
         0x6F6E64, 0x4C4C44, 0x727269, 0x888880, 0xA2A29A, 0xA4A49C, 0x9E9F97, 0xBABAB4,
         0x645D52, 0x52534A, 0x77786F, 0x95958C, 0xADADA4, 0xAEAEA6, 0xA6A79E, 0xB9B9B3,
@@ -1713,6 +1721,8 @@ class MakhosOverlayService : AccessibilityService() {
         var orangeCnt = 0
         var sumR = 0.0
         var sumRSq = 0.0
+        var sumLum = 0.0
+        var sumSat = 0.0
         var centerCnt = 0
         var centerSatSum = 0.0
         var centerLumSum = 0.0
@@ -1738,13 +1748,15 @@ class MakhosOverlayService : AccessibilityService() {
                     if (r > 190 && g > 190 && bl > 190 && (mx - mn) < 30) whiteCnt++
                     if (bl > 110 && g > 105 && (bl - r) > -15 && (g - r) > -10 && (mx - mn) > 25) tealCnt++
                     if (r > 170 && g in 60..175 && bl < 95 && (r - bl) > 95 && (r - g) > 35) orangeCnt++
+                    val lum = 0.299 * r + 0.587 * g + 0.114 * bl
                     sumR += r
                     sumRSq += r.toDouble() * r.toDouble()
+                    sumLum += lum
+                    sumSat += sat
 
                     val dx = abs(x - midX) / (max(1, x1 - x0).toFloat() * 0.5f)
                     val dy = abs(y - midY) / (max(1, y1 - y0).toFloat() * 0.5f)
                     if (dx < 0.45f && dy < 0.45f) {
-                        val lum = 0.299 * r + 0.587 * g + 0.114 * bl
                         centerCnt++
                         centerSatSum += sat
                         centerLumSum += lum
@@ -1758,13 +1770,15 @@ class MakhosOverlayService : AccessibilityService() {
         }
 
         if (total == 0) return MakhosEngine.EMPTY
-        if (bgDiff * 100f / total < 55f) return MakhosEngine.EMPTY
+        if (bgDiff * 100f / total < 45f) return MakhosEngine.EMPTY
 
         val whitePct = whiteCnt * 100f / total
         val tealPct = tealCnt * 100f / total
         val orangePct = orangeCnt * 100f / total
         val meanR = sumR / total
         val stdR = sqrt(max(0.0, sumRSq / total - meanR * meanR))
+        val meanLum = sumLum / total
+        val meanSat = sumSat / total
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
         val centerLumMean = if (centerCnt > 0) centerLumSum / centerCnt else 0.0
         val centerLumStd = if (centerCnt > 0) {
@@ -1780,9 +1794,18 @@ class MakhosOverlayService : AccessibilityService() {
         val sOK = nccRgb(patch, T_OK)
         val sWM = nccRgb(patch, T_WM)
         val sWK = nccRgb(patch, T_WK)
+        val maxO = max(sOM, sOK)
+        val maxW = max(sWM, sWK)
+
+        // Reject fading capture explosion smoke/burn marks so they never become phantom opponent pieces
+        if (orangePct < 5.0f && tealPct < 2.0f && maxW < 0.65f && (meanLum < 105.0 || centerLumStd < 18.0) && meanSat > 45.0) {
+            return MakhosEngine.EMPTY
+        }
 
         val isDefaultOrange = orangePct >= 12.0f && whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
-        val isDefaultWhite = whitePct >= 3.5f && tealPct < 2.0f && centerSatAvg < 28.0
+        // White piece detection immune to <10s red low-time warning flash via NCC template matching
+        val isDefaultWhite = (whitePct >= 3.5f && tealPct < 2.0f && centerSatAvg < 28.0) ||
+            (maxW >= 0.72f && maxW > maxO + 0.03f && tealPct < 2.0f)
         val isOppWhiteKing = sWK >= 0.65f && sWK > sWM + 0.12f
 
         return if (playerOrange) {
