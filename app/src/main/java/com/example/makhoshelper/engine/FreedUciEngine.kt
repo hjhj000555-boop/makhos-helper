@@ -591,24 +591,31 @@ object FreedUciEngine {
                     val repCount = histFenCounts[currentFen] ?: 1
                     return PositionState(cmd, repCount > 1 || histMoves.size >= 50)
                 }
-                if (prevTurn != isPlayerTurn && histMoves.size < 200) {
+                if (prevTurn != isPlayerTurn && histMoves.size < 80) {
                     val legalFromPrev = generateLegalMoves(prevBoard, prevTurn)
-                    var matchedUci: String? = null
+                    var matchedMove: MakhosEngine.Move? = null
                     for (m in legalFromPrev) {
                         val after = applyMove(prevBoard, m, prevTurn)
                         if (boardsEqual(after, board)) {
-                            matchedUci = formatUciMove(m)
+                            matchedMove = m
                             break
                         }
                     }
-                    if (matchedUci != null) {
-                        histMoves.add(matchedUci)
-                        histLastBoard = Array(8) { board[it].copyOf() }
-                        histLastTurn = isPlayerTurn
-                        val newCount = (histFenCounts[currentFen] ?: 0) + 1
-                        histFenCounts[currentFen] = newCount
-                        val cmd = "position fen $baseFen moves ${histMoves.joinToString(" ")}"
-                        return PositionState(cmd, newCount > 1 || histMoves.size >= 50)
+                    if (matchedMove != null) {
+                        val movingPiece = prevBoard[matchedMove.fromRow][matchedMove.fromCol]
+                        val isQuietKingMove = matchedMove.captures.isEmpty() &&
+                            (movingPiece == MakhosEngine.P_KING || movingPiece == MakhosEngine.O_KING)
+                        if (isQuietKingMove) {
+                            // Only quiet King moves affect 3-fold repetition & 80-ply draw clock;
+                            // keeps UCI 'position fen ... moves ...' short and free of multi-jump tokens.
+                            histMoves.add(formatUciMove(matchedMove))
+                            histLastBoard = Array(8) { board[it].copyOf() }
+                            histLastTurn = isPlayerTurn
+                            val newCount = (histFenCounts[currentFen] ?: 0) + 1
+                            histFenCounts[currentFen] = newCount
+                            val cmd = "position fen $baseFen moves ${histMoves.joinToString(" ")}"
+                            return PositionState(cmd, newCount > 1 || histMoves.size >= 40)
+                        }
                     }
                 }
             }
@@ -713,12 +720,17 @@ object FreedUciEngine {
             if (cacheable) {
                 getCachedResult(cacheKey)?.let { return@synchronized it }
             }
-            val result =
+            var result =
                 if (isReady()) {
                     runSearchOnce(snap, isPlayerTurn, moveTimeMs, id, fen, posState.positionCmd, mode, legalMoves)
                 } else {
                     null
                 }
+            if (result == null && posState.positionCmd.contains(" moves ") && id == latestReq.get() && isReady()) {
+                Log.w(TAG, "Freed moves-position failed; resetting history and retrying pure FEN")
+                resetHistory()
+                result = runSearchOnce(snap, isPlayerTurn, moveTimeMs, id, fen, "position fen $fen", mode, legalMoves)
+            }
             if (id == latestReq.get() && !isReady()) rebootInBackground()
             val valid = result?.takeIf { id == latestReq.get() }
             if (valid != null) {
@@ -786,6 +798,7 @@ object FreedUciEngine {
             var hasScore = false
             var cpForcedWin = false
             var wdlOutcome: String? = null
+            var positionError = false
             val deadline = SystemClock.elapsedRealtime() + moveTimeMs + 1400L
             try {
                 while (SystemClock.elapsedRealtime() < deadline) {
@@ -817,11 +830,20 @@ object FreedUciEngine {
                                     }
                                 }
                             }
-                        } else if (trimmed.startsWith("info string wdl ")) {
-                            val wdl = trimmed.removePrefix("info string wdl ").trim()
-                            if (wdl == "WIN" || wdl == "DRAW" || wdl == "LOSS") {
-                                wdlOutcome = wdl
-                                hasScore = true
+                        } else if (trimmed.startsWith("info string ")) {
+                            val msg = trimmed.removePrefix("info string ").trim()
+                            if (msg.startsWith("wdl ")) {
+                                val wdl = msg.removePrefix("wdl ").trim()
+                                if (wdl == "WIN" || wdl == "DRAW" || wdl == "LOSS") {
+                                    wdlOutcome = wdl
+                                    hasScore = true
+                                }
+                            } else {
+                                val low = msg.lowercase()
+                                if (low.contains("error") || low.contains("invalid") || low.contains("illegal")) {
+                                    Log.w(TAG, "Freed engine error: $msg (cmd=$positionCmd)")
+                                    positionError = true
+                                }
                             }
                         } else if (!isBound) {
                             val cpIdx = trimmed.indexOf(" score cp ")
@@ -904,7 +926,7 @@ object FreedUciEngine {
                 shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
                 return null
             }
-            if (wasInterrupted || reqId != latestReq.get()) return null
+            if (wasInterrupted || reqId != latestReq.get() || positionError) return null
             val tok = bestMoveToken ?: return null
             val isForcedWin = when (wdlOutcome) {
                 "WIN" -> true
