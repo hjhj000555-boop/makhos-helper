@@ -22,7 +22,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
+import com.example.makhoshelper.MainActivity
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
@@ -34,6 +36,7 @@ class ScreenCaptureService : Service() {
         const val ACTION_STOP = "com.example.makhoshelper.action.STOP_CAPTURE"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_ENABLE_ASSISTANT = "extra_enable_assistant"
 
         private const val CHANNEL_ID = "nxaim0zq_betting_capture"
         private const val NOTIF_ID = 4102
@@ -41,6 +44,15 @@ class ScreenCaptureService : Service() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var onStateChanged: ((Boolean) -> Unit)? = null
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        private fun notifyState(running: Boolean) {
+            mainHandler.post { onStateChanged?.invoke(running) }
+        }
 
         private const val MIN_FRAME_MS = 33L
         private val frameLock = Any()
@@ -82,11 +94,12 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        fun start(context: Context, resultCode: Int, data: Intent) {
+        fun start(context: Context, resultCode: Int, data: Intent, enableAssistant: Boolean = false) {
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
+                putExtra(EXTRA_ENABLE_ASSISTANT, enableAssistant)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -157,10 +170,21 @@ class ScreenCaptureService : Service() {
             return START_NOT_STICKY
         }
 
+        val enableAssistant = intent.getBooleanExtra(EXTRA_ENABLE_ASSISTANT, false)
         mediaProjection = projection
         projection.registerCallback(projectionCallback, captureHandler)
-        setupOrResizeSurface()
-        isRunning = true
+        captureHandler?.post {
+            if (!setupOrResizeSurface()) return@post
+            isRunning = true
+            if (enableAssistant) {
+                getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putString(MainActivity.KEY_ACTIVE_GAME, "makhos")
+                    .putString(MainActivity.KEY_THINK_SPEED, MainActivity.SPEED_BETTING)
+                    .putBoolean(MainActivity.KEY_ASSISTANT_ENABLED, true)
+                    .apply()
+            }
+            notifyState(true)
+        }
         return START_NOT_STICKY
     }
 
@@ -221,12 +245,12 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun setupOrResizeSurface() {
-        val projection = mediaProjection ?: return
-        val handler = captureHandler ?: return
+    private fun setupOrResizeSurface(): Boolean {
+        val projection = mediaProjection ?: return false
+        val handler = captureHandler ?: return false
         val (w, h, dpi) = queryScreenSize()
         if (w == currentWidth && h == currentHeight && imageReader != null && virtualDisplay != null) {
-            return
+            return true
         }
 
         currentWidth = w
@@ -242,23 +266,8 @@ class ScreenCaptureService : Service() {
 
         val vd = virtualDisplay
         if (vd == null) {
-            virtualDisplay = projection.createVirtualDisplay(
-                "NxaimBettingDisplay",
-                w,
-                h,
-                dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                newReader.surface,
-                null,
-                handler
-            )
-        } else {
-            try {
-                vd.resize(w, h, dpi)
-                vd.surface = newReader.surface
-            } catch (_: Exception) {
-                try { vd.release() } catch (_: Exception) { }
-                virtualDisplay = projection.createVirtualDisplay(
+            virtualDisplay = try {
+                projection.createVirtualDisplay(
                     "NxaimBettingDisplay",
                     w,
                     h,
@@ -268,6 +277,33 @@ class ScreenCaptureService : Service() {
                     null,
                     handler
                 )
+            } catch (_: Exception) {
+                try { oldReader?.close() } catch (_: Exception) { }
+                stopCaptureAndSelf()
+                return false
+            }
+        } else {
+            try {
+                vd.resize(w, h, dpi)
+                vd.surface = newReader.surface
+            } catch (_: Exception) {
+                try { vd.release() } catch (_: Exception) { }
+                virtualDisplay = try {
+                    projection.createVirtualDisplay(
+                        "NxaimBettingDisplay",
+                        w,
+                        h,
+                        dpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        newReader.surface,
+                        null,
+                        handler
+                    )
+                } catch (_: Exception) {
+                    try { oldReader?.close() } catch (_: Exception) { }
+                    stopCaptureAndSelf()
+                    return false
+                }
             }
         }
 
@@ -275,6 +311,7 @@ class ScreenCaptureService : Service() {
         try { pendingImage?.close() } catch (_: Exception) { }
         pendingImage = null
         try { oldReader?.close() } catch (_: Exception) { }
+        return true
     }
 
     private val publishPending = Runnable {
@@ -290,6 +327,10 @@ class ScreenCaptureService : Service() {
     }
 
     private fun onImageAvailable(reader: ImageReader) {
+        if (reader !== imageReader) {
+            try { reader.acquireLatestImage()?.close() } catch (_: Exception) { }
+            return
+        }
         val image = try {
             reader.acquireLatestImage()
         } catch (_: Exception) {
@@ -332,7 +373,9 @@ class ScreenCaptureService : Service() {
     }
 
     private fun releaseCaptureResources() {
+        val wasRunning = isRunning
         isRunning = false
+        if (wasRunning) notifyState(false)
         val thread = captureThread
         captureThread = null
         captureHandler?.removeCallbacksAndMessages(null)

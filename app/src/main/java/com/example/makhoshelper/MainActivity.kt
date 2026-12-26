@@ -1,13 +1,16 @@
 package com.example.makhoshelper
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.TypedValue
@@ -23,6 +26,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import com.example.makhoshelper.service.ScreenCaptureService
 
 class MainActivity : AppCompatActivity() {
@@ -41,6 +45,8 @@ class MainActivity : AppCompatActivity() {
         const val SPEED_BETTING = "BETTING"
         const val SPEED_BLITZ = "BLITZ"
         const val SPEED_MAX = "MAX"
+
+        private const val STATE_SHOWING_MAKHOS = "state_showing_makhos"
     }
 
     private lateinit var hubScroll: ScrollView
@@ -61,16 +67,18 @@ class MainActivity : AppCompatActivity() {
 
     private var showingMakhosPage = false
 
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        launchScreenCaptureIntent()
+    }
+
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            ScreenCaptureService.start(this, result.resultCode, result.data!!)
-            getPrefs().edit()
-                .putString(KEY_ACTIVE_GAME, "makhos")
-                .putString(KEY_THINK_SPEED, SPEED_BETTING)
-                .putBoolean(KEY_ASSISTANT_ENABLED, true)
-                .apply()
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            ScreenCaptureService.start(this, result.resultCode, data, enableAssistant = true)
             Toast.makeText(
                 this,
                 "เปิดโหมดมหากษัตริย์เรียลไทม์แล้ว เข้าเกมได้เลยครับ",
@@ -102,16 +110,29 @@ class MainActivity : AppCompatActivity() {
 
         hubScroll = buildHubPage()
         makhosScroll = buildMakhosPage()
-        makhosScroll.visibility = View.GONE
+        showingMakhosPage = savedInstanceState?.getBoolean(STATE_SHOWING_MAKHOS, false) ?: false
+        hubScroll.visibility = if (showingMakhosPage) View.GONE else View.VISIBLE
+        makhosScroll.visibility = if (showingMakhosPage) View.VISIBLE else View.GONE
 
         root.addView(hubScroll)
         root.addView(makhosScroll)
         setContentView(root)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_SHOWING_MAKHOS, showingMakhosPage)
+    }
+
     override fun onResume() {
         super.onResume()
+        ScreenCaptureService.onStateChanged = { refreshUi() }
         refreshUi()
+    }
+
+    override fun onPause() {
+        ScreenCaptureService.onStateChanged = null
+        super.onPause()
     }
 
     @Deprecated("Deprecated in Java")
@@ -516,18 +537,18 @@ class MainActivity : AppCompatActivity() {
             container,
             SPEED_BETTING,
             "🎯 โหมดมหากษัตริย์ (เรียลไทม์ • เส้นบอก • ไร้เสียง)",
-            "จับภาพ 10 FPS • วาดลูกศรนำทางทันทีไม่มีเสียง • กดผ่านเส้นได้ • Freed V2 เต็มพลัง 0.1–0.3 วิ"
+            "จับภาพ 30 FPS • วาดลูกศรนำทางทันทีไม่มีเสียง • กดผ่านเส้นได้ • Freed V2 เต็มพลัง 0.22–0.65 วิ"
         )
         addSpeedOption(
             container,
             SPEED_BLITZ,
-            "⚡ เกมไว / บลิตซ์ (เสียงบอก • 0.8–1.8 วิ)",
+            "⚡ เกมไว / บลิตซ์ (เสียงบอก • 0.28–0.8 วิ)",
             "เหมาะกับเกม 1 นาทีแบบฟังเสียง • ออกเสียงไวไม่หมดเวลา + จับหมากพลาดลงโทษทันที"
         )
         addSpeedOption(
             container,
             SPEED_MAX,
-            "🧠 คิดเต็มพลัง (เสียงบอก • 3–4 วิ)",
+            "🧠 คิดเต็มพลัง (เสียงบอก • 0.55–1.85 วิ)",
             "เหมาะกับเกมเวลายาว • Freed V2 คิดลึกสุดขีด + จับหมากพลาดแล้วปิดเกมโหด"
         )
 
@@ -672,19 +693,28 @@ class MainActivity : AppCompatActivity() {
     private fun onSpeedOptionSelected(speedKey: String) {
         val prefs = getPrefs()
         val currentlyOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false)
+        if (currentlyOn && speedKey == SPEED_BETTING && !ScreenCaptureService.isRunning) {
+            requestScreenCapturePermission()
+            return
+        }
         prefs.edit().putString(KEY_THINK_SPEED, speedKey).apply()
-
-        if (currentlyOn) {
-            if (speedKey == SPEED_BETTING && !ScreenCaptureService.isRunning) {
-                requestScreenCapturePermission()
-            } else if (speedKey != SPEED_BETTING && ScreenCaptureService.isRunning) {
-                ScreenCaptureService.stop(this)
-            }
+        if (currentlyOn && speedKey != SPEED_BETTING && ScreenCaptureService.isRunning) {
+            ScreenCaptureService.stop(this)
         }
         refreshUi()
     }
 
     private fun requestScreenCapturePermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        launchScreenCaptureIntent()
+    }
+
+    private fun launchScreenCaptureIntent() {
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mpm == null) {
             Toast.makeText(this, "เครื่องนี้ไม่รองรับการจับภาพหน้าจอเรียลไทม์", Toast.LENGTH_LONG).show()
@@ -790,7 +820,7 @@ class MainActivity : AppCompatActivity() {
             toggleAssistantBtn.setTextColor(Color.WHITE)
             toggleAssistantBtn.background = roundBg("#DC2626", "#00000000", 16, 0)
             val captureTag = if (selectedSpeed == SPEED_BETTING) {
-                if (ScreenCaptureService.isRunning) " • 10 FPS ✓" else " • โหมดสำรอง 1 FPS"
+                if (ScreenCaptureService.isRunning) " • 30 FPS ✓" else " • โหมดสำรอง 1 FPS"
             } else {
                 ""
             }
@@ -822,8 +852,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun speedShortName(speed: String): String = when (speed) {
         SPEED_BETTING -> "มหากษัตริย์ (เส้นบอกเรียลไทม์)"
-        SPEED_MAX -> "คิดเต็มพลัง 3–4 วิ"
-        else -> "บลิตซ์ 0.8–1.8 วิ"
+        SPEED_MAX -> "คิดเต็มพลัง 0.55–1.85 วิ"
+        else -> "บลิตซ์ 0.28–0.8 วิ"
     }
 
     private fun isAccessibilityEnabled(): Boolean {
