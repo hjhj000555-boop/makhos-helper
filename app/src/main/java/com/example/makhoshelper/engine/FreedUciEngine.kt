@@ -612,6 +612,9 @@ object FreedUciEngine {
                     }
                 }
             }
+            if (!isPlayerTurn && baseFen != null) {
+                return PositionState("position fen $currentFen", false)
+            }
             // Fresh match or skipped ply: reset cleanly to current FEN
             histBaseFen = currentFen
             histLastBoard = Array(8) { board[it].copyOf() }
