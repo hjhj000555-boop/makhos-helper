@@ -168,7 +168,7 @@ class ScreenCaptureService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "โหมดเดิมพันเรียลไทม์",
+                "โหมดมหากษัตริย์เรียลไทม์",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 setShowBadge(false)
@@ -186,7 +186,7 @@ class ScreenCaptureService : Service() {
         }
 
         val notif = builder
-            .setContentTitle("nxaim0zq • โหมดเดิมพัน")
+            .setContentTitle("nxaim0zq • โหมดมหากษัตริย์")
             .setContentText("กำลังอ่านกระดานเรียลไทม์ (10 FPS)")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
