@@ -340,7 +340,7 @@ class MakhosOverlayService : AccessibilityService() {
             val summary = FreedUciEngine.getStatusSummary()
             if (isBettingMode()) {
                 val fpsTag = if (ScreenCaptureService.isRunning) "10 FPS" else "1 FPS"
-                showToast("โหมดเดิมพัน ($fpsTag) • $summary")
+                showToast("โหมดมหากษัตริย์ ($fpsTag) • $summary")
             } else {
                 showToast(summary)
             }
