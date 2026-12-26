@@ -101,6 +101,8 @@ class MakhosOverlayService : AccessibilityService() {
     private var stableBoardStreak = 0
     private var botClockLockTicks = 0
     private var lastBotLockTickMs = 0L
+    // Non-zero once our pieces left the suggested position while our turn ring is still lit
+    private var ourMoveSeenAtMs = 0L
     private val myKingMissingStreak = HashMap<Int, Int>()
     private val oppKingMissingStreak = HashMap<Int, Int>()
 
@@ -415,6 +417,7 @@ class MakhosOverlayService : AccessibilityService() {
         stableBoardStreak = 0
         botClockLockTicks = 0
         lastBotLockTickMs = 0L
+        ourMoveSeenAtMs = 0L
         myKingMissingStreak.clear()
         oppKingMissingStreak.clear()
         clearOverlayArrow()
@@ -559,12 +562,19 @@ class MakhosOverlayService : AccessibilityService() {
             lastTopClockTickAtMs = 0L
             oppMovedTriggerAtMs = 0L
             oppMoveTriggerStreak = 0
+            ourMoveSeenAtMs = 0L
             stopSpeakingNow()
             clearOverlayArrow()
             if (leftBoardAtMs == 0L) {
                 leftBoardAtMs = nowGuard
             } else if (nowGuard - leftBoardAtMs >= 120_000L) {
                 resetAllState()
+            } else if (nowGuard - leftBoardAtMs >= 1500L) {
+                // Drop the old suggestion, otherwise a new board looks like "our piece already moved"
+                lastSpokenKey = null
+                lastSpokenMySig = null
+                lastCmdFrom = null
+                lastCmdTo = null
             }
             return
         }
@@ -659,9 +669,22 @@ class MakhosOverlayService : AccessibilityService() {
         }
         val oppJustMovedTrigger = (oppMovedTriggerAtMs > 0L && nowClock - oppMovedTriggerAtMs <= 2200L)
 
+        // Avatar turn ring (landscape): read every frame. It flips the moment the turn changes and,
+        // unlike the clock area, is not affected by the "+11" bonus animation.
+        // Thresholds: a lit ring measures 21-27%, an unlit one 0%.
+        // A permanently yellow avatar picture makes both sides read "lit" on one turn, which is
+        // treated as unknown and falls back to the bracket/clock logic below.
+        val botRing = if (landscape) sampleYellowPct(bitmap, w * 0.054f, h * 0.855f, w * 0.056f, h * 0.122f) else 0f
+        val topRing = if (landscape) sampleYellowPct(bitmap, w * 0.054f, h * 0.018f, w * 0.056f, h * 0.122f) else 0f
+        val ourRingLit = botRing >= 8f
+        val ourRingOnly = ourRingLit && topRing < 2f
+        val oppRingOnly = topRing >= 8f && botRing < 2f
+
         val isOurTurn = if (landscape) {
             // Prioritize instant triggers (green brackets, opponent-just-moved board change, or active 1Hz bottom clock)
             when {
+                oppRingOnly -> false
+                ourRingOnly -> true
                 topClockTickStreak >= 2 && !botClockActive && !oppJustMovedTrigger -> false
                 bracketCells.isNotEmpty() -> true
                 oppJustMovedTrigger -> true
@@ -694,7 +717,7 @@ class MakhosOverlayService : AccessibilityService() {
         val now = System.currentTimeMillis()
         if (isOurTurn) {
             oppTurnStreak = 0
-            handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape)
+            handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape, ourRingLit)
         } else {
             stopSpeakingNow()
             oppTurnStreak++
@@ -703,7 +726,12 @@ class MakhosOverlayService : AccessibilityService() {
             if (oppTurnStreak >= 2) {
                 clearOverlayArrow()
                 lastDrawnKey = null
-                if (moveConfirmStreak > 0 && lastOppSig != null) {
+                ourMoveSeenAtMs = 0L
+                if (oppRingOnly) {
+                    // The ring proves the turn was handed over: no board-signature lock needed
+                    waitingOppBoardSig = null
+                    waitingOppSinceMs = 0L
+                } else if (moveConfirmStreak > 0 && lastOppSig != null) {
                     waitingOppBoardSig = lastOppSig
                     waitingOppSinceMs = now
                     botClockLockTicks = 0
@@ -841,7 +869,8 @@ class MakhosOverlayService : AccessibilityService() {
         bracketCells: List<Pair<Int, Int>>,
         goldCells: List<Pair<Int, Int>>,
         now: Long,
-        landscape: Boolean
+        landscape: Boolean,
+        ourRingLit: Boolean
     ) {
         val orange = detectPlayerOrangeSafe(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
         lastKnownOrange = orange
@@ -884,6 +913,7 @@ class MakhosOverlayService : AccessibilityService() {
             stableBoardStreak = 0
             botClockLockTicks = 0
             lastBotLockTickMs = 0L
+            ourMoveSeenAtMs = 0L
             myKingMissingStreak.clear()
             oppKingMissingStreak.clear()
             seenStartOfGame = (curPieceCount >= 14)
@@ -908,6 +938,46 @@ class MakhosOverlayService : AccessibilityService() {
         val prevSpokenOpp = lastSpokenOppCoords
         // Opponent already moved if ANY opponent piece appeared on a square not present before our move
         val oppAddedNewPiece = prevSpokenOpp != null && curOppCoords.any { !prevSpokenOpp.contains(it) }
+
+        // 0) Our ring is still lit but our pieces already left the suggested position: the move is
+        //    sliding/jumping (or just finished). Never search a half-finished board, where a flying
+        //    piece reads as an opponent piece. Stay silent until the opponent's turn is seen.
+        //    A multi-capture arrow stays up meanwhile, so it still guides hop-by-hop input.
+        if (ourRingLit) {
+            if (ourMoveSeenAtMs != 0L) {
+                if (now - ourMoveSeenAtMs < 4000L) {
+                    stopSpeakingNow()
+                    return
+                }
+                // Ring never flipped (misread, or a multi-capture tapped hop by hop): advise again
+                ourMoveSeenAtMs = 0L
+                lastSpokenKey = null
+                lastSpokenText = null
+                lastSpokenMySig = null
+                lastCmdFrom = null
+                lastCmdTo = null
+                stableBoardKey = null
+                stableBoardStreak = 0
+            }
+            val shownMySig = lastSpokenMySig
+            val from = lastCmdFrom
+            if (shownMySig != null && from != null) {
+                val piece = board[from.first][from.second]
+                val leftFrom = piece != MakhosEngine.P_MAN && piece != MakhosEngine.P_KING
+                // Only our own move can put one of our pieces on a new square
+                val landed = mySig.indices.any { mySig[it] == 'p' && shownMySig[it] == '.' }
+                if (leftFrom || landed) {
+                    stopSpeakingNow() // cut speech on the first frame; latch only after two
+                    moveConfirmStreak++
+                    if (moveConfirmStreak >= 2) {
+                        moveConfirmStreak = 0
+                        ourMoveSeenAtMs = now
+                        if ((lastShownMove?.captures?.size ?: 0) < 2) clearOverlayArrow()
+                    }
+                    return
+                }
+            }
+        }
 
         // 1) INSTANT CUT-OFF when WE moved (quiet move OR our capture — checked BEFORE opponent-change reset
         //    so eating an enemy piece before the timer flips is NEVER mistaken for an opponent move,
