@@ -16,6 +16,8 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.Display
@@ -79,7 +81,7 @@ class MakhosOverlayService : AccessibilityService() {
     private val boardGen = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var isSpeaking = false
     private var oppTurnStreak = 0
-    private var moveConfirmStreak = 0
+    private var moveConfirmPending = false
     private var topClockTickStreak = 0
     private var leftBoardAtMs = 0L
     @Volatile private var lastClockCheckAtMs = 0L
@@ -94,17 +96,41 @@ class MakhosOverlayService : AccessibilityService() {
     private var arrowOverlayView: MoveArrowOverlayView? = null
     private var lastShownMove: MakhosEngine.Move? = null
     private var lastShownHighlight = false
-    private var lastDrawnKey: String? = null
+    @Volatile private var lastDrawnKey: String? = null
+    @Volatile private var arrowGhostUntilMs = 0L
     @Volatile private var activeArrowRoles: Map<Int, Int> = emptyMap()
     private var lastSpokenOppCoords: Set<Int>? = null
-    private var stableBoardKey: String? = null
-    private var stableBoardStreak = 0
     private var botClockLockTicks = 0
     private var lastBotLockTickMs = 0L
     // Non-zero once our pieces left the suggested position while our turn ring is still lit
     private var ourMoveSeenAtMs = 0L
-    private val myKingMissingStreak = HashMap<Int, Int>()
-    private val oppKingMissingStreak = HashMap<Int, Int>()
+    private val myKingMissingStreak = HashMap<Int, Long>()
+    private val oppKingMissingStreak = HashMap<Int, Long>()
+
+    private class Hold {
+        private var key: String? = null
+        private var since = 0L
+        fun ready(k: String, ms: Long): Boolean {
+            val now = SystemClock.uptimeMillis()
+            if (k != key) {
+                key = k
+                since = now
+            }
+            return now - since >= ms
+        }
+        fun reset() {
+            key = null
+        }
+    }
+    private val boardHold = Hold()
+    private val oppTurnHold = Hold()
+    private val oppTrigHold = Hold()
+    private val moveConfirmHold = Hold()
+
+    private var frameBuf: Bitmap? = null
+    private var probeBuf: Bitmap? = null
+    private var seenSeq = -1L
+    private var lastProcessAtMs = 0L
 
     private val pollRunnable = Runnable { pollOnce() }
 
@@ -116,10 +142,10 @@ class MakhosOverlayService : AccessibilityService() {
     private var prevPieceCount: Int = 0
     private var seenStartOfGame = false
     private val oppKingCoords = HashSet<Int>()
-    private val oppKingVotes = HashMap<Int, Int>()
+    private val oppKingVotes = HashMap<Int, Long>()
     private var prevOppCoords: Set<Int>? = null
     private val myKingCoords = HashSet<Int>()
-    private val myKingVotes = HashMap<Int, Int>()
+    private val myKingVotes = HashMap<Int, Long>()
     private var prevMyCoords: Set<Int>? = null
 
     private data class PickResult(
@@ -341,7 +367,7 @@ class MakhosOverlayService : AccessibilityService() {
             FreedUciEngine.warmup()
             val summary = FreedUciEngine.getStatusSummary()
             if (isBettingMode()) {
-                val fpsTag = if (ScreenCaptureService.isRunning) "10 FPS" else "1 FPS"
+                val fpsTag = if (ScreenCaptureService.isRunning) "30 FPS" else "1 FPS"
                 showToast("โหมดมหากษัตริย์ ($fpsTag) • $summary")
             } else {
                 showToast(summary)
@@ -351,7 +377,7 @@ class MakhosOverlayService : AccessibilityService() {
             announcedStart = true
             speak(if (ttsThai) "เริ่มแล้ว" else "Started")
         }
-        scheduleNextPoll(if (isBettingMode() && ScreenCaptureService.isRunning) 80L else 250L)
+        scheduleNextPoll(if (isBettingMode() && ScreenCaptureService.isRunning) 33L else 250L)
     }
 
     private fun stopAutoMode() {
@@ -398,7 +424,8 @@ class MakhosOverlayService : AccessibilityService() {
         lastPonderKey = null
         isSpeaking = false
         oppTurnStreak = 0
-        moveConfirmStreak = 0
+        moveConfirmPending = false
+        moveConfirmHold.reset()
         topClockTickStreak = 0
         leftBoardAtMs = 0L
         lastClockCheckAtMs = 0L
@@ -413,11 +440,14 @@ class MakhosOverlayService : AccessibilityService() {
         lastDrawnKey = null
         activeArrowRoles = emptyMap()
         lastSpokenOppCoords = null
-        stableBoardKey = null
-        stableBoardStreak = 0
         botClockLockTicks = 0
         lastBotLockTickMs = 0L
         ourMoveSeenAtMs = 0L
+        boardHold.reset()
+        oppTurnHold.reset()
+        oppTrigHold.reset()
+        seenSeq = -1L
+        lastProcessAtMs = 0L
         myKingMissingStreak.clear()
         oppKingMissingStreak.clear()
         clearOverlayArrow()
@@ -448,8 +478,8 @@ class MakhosOverlayService : AccessibilityService() {
         if (!autoRunning) return
         mainHandler.removeCallbacks(pollRunnable)
         val elapsed = System.currentTimeMillis() - lastShotAtMs
-        val targetInterval = if (isBettingMode() && ScreenCaptureService.isRunning) 100L else 1010L
-        val floorDelay = if (isBettingMode() && ScreenCaptureService.isRunning) min(minDelayMs, 40L) else minDelayMs
+        val targetInterval = if (isBettingMode() && ScreenCaptureService.isRunning) 33L else 1010L
+        val floorDelay = if (isBettingMode() && ScreenCaptureService.isRunning) min(minDelayMs, 8L) else minDelayMs
         val waitMs = max(floorDelay, targetInterval - elapsed)
         mainHandler.postDelayed(pollRunnable, waitMs)
     }
@@ -459,26 +489,33 @@ class MakhosOverlayService : AccessibilityService() {
         pollInFlight = true
         lastShotAtMs = System.currentTimeMillis()
 
-        // Real-time 10 FPS MediaProjection path for Betting Mode
+        // Real-time 30 FPS MediaProjection path for Betting Mode (reusable buffer, zero per-frame alloc)
         if (isBettingMode() && ScreenCaptureService.isRunning) {
             worker.execute {
-                val bitmap = ScreenCaptureService.copyLatestFrame()
-                if (bitmap == null || !autoRunning) {
-                    bitmap?.recycle()
-                    mainHandler.post {
-                        pollInFlight = false
-                        scheduleNextPoll(60L)
-                    }
-                    return@execute
-                }
                 try {
-                    processAutoFrame(bitmap)
-                } catch (_: Exception) {
+                    val seq = ScreenCaptureService.frameSeq
+                    val now = SystemClock.uptimeMillis()
+                    if (autoRunning && (seq != seenSeq || now - lastProcessAtMs >= 60L)) {
+                        if (seq != seenSeq || frameBuf == null || frameBuf?.isRecycled == true) {
+                            val fresh = ScreenCaptureService.copyLatestFrameInto(frameBuf)
+                            if (fresh == null) {
+                                seenSeq = seq
+                                return@execute
+                            }
+                            frameBuf = fresh
+                            seenSeq = seq
+                        }
+                        frameBuf?.let {
+                            lastProcessAtMs = now
+                            processAutoFrame(it)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w("MakhosOverlay", "frame failed", e)
                 } finally {
-                    bitmap.recycle()
                     mainHandler.post {
                         pollInFlight = false
-                        scheduleNextPoll(35L)
+                        scheduleNextPoll(8L)
                     }
                 }
             }
@@ -562,7 +599,11 @@ class MakhosOverlayService : AccessibilityService() {
             lastTopClockTickAtMs = 0L
             oppMovedTriggerAtMs = 0L
             oppMoveTriggerStreak = 0
+            oppTrigHold.reset()
             ourMoveSeenAtMs = 0L
+            boardHold.reset()
+            oppTurnHold.reset()
+            oppTrigHold.reset()
             stopSpeakingNow()
             clearOverlayArrow()
             if (leftBoardAtMs == 0L) {
@@ -655,17 +696,15 @@ class MakhosOverlayService : AccessibilityService() {
             if (isValidBoardState(probeBoard)) {
                 val probeOppSig = buildOppSig(probeBoard)
                 if (probeOppSig != refOppSig) {
-                    oppMoveTriggerStreak++
-                    if (oppMoveTriggerStreak >= 2) {
+                    if (oppTrigHold.ready(probeOppSig, 100L)) {
                         oppMovedTriggerAtMs = nowClock
-                        oppMoveTriggerStreak = 0
                     }
                 } else {
-                    oppMoveTriggerStreak = 0
+                    oppTrigHold.reset()
                 }
             }
         } else {
-            oppMoveTriggerStreak = 0
+            oppTrigHold.reset()
         }
         val oppJustMovedTrigger = (oppMovedTriggerAtMs > 0L && nowClock - oppMovedTriggerAtMs <= 2200L)
 
@@ -710,34 +749,34 @@ class MakhosOverlayService : AccessibilityService() {
         val curThumb = sampleBoardThumb(bitmap, boardLeft, boardTop, boardW, boardH)
         val prev = prevThumb
         prevThumb = curThumb
-        if (prev != null && hasHeavyCenterOverlay(prev, curThumb)) {
+        if (!oppRingOnly && prev != null && hasHeavyCenterOverlay(prev, curThumb)) {
             return
         }
 
         val now = System.currentTimeMillis()
         if (isOurTurn) {
             oppTurnStreak = 0
+            oppTurnHold.reset()
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape, ourRingLit)
         } else {
             stopSpeakingNow()
             oppTurnStreak++
-            // Require 2 consecutive opponent-turn frames before clearing arrow/state so 1-frame
-            // bracket or clock flickers never blink the arrow off mid-turn!
-            if (oppTurnStreak >= 2) {
+            if (oppRingOnly || oppTurnHold.ready("opp", 120L)) {
+                boardHold.reset()
                 clearOverlayArrow()
-                lastDrawnKey = null
                 ourMoveSeenAtMs = 0L
                 if (oppRingOnly) {
                     // The ring proves the turn was handed over: no board-signature lock needed
                     waitingOppBoardSig = null
                     waitingOppSinceMs = 0L
-                } else if (moveConfirmStreak > 0 && lastOppSig != null) {
+                } else if (moveConfirmPending && lastOppSig != null) {
                     waitingOppBoardSig = lastOppSig
                     waitingOppSinceMs = now
                     botClockLockTicks = 0
                     lastBotLockTickMs = 0L
                 }
-                moveConfirmStreak = 0
+                moveConfirmPending = false
+                moveConfirmHold.reset()
                 lastSpokenKey = null
                 lastSpokenText = null
                 lastSpokenMySig = null
@@ -745,13 +784,20 @@ class MakhosOverlayService : AccessibilityService() {
                 lastCmdTo = null
                 lastShownMove = null
                 lastSpokenOppCoords = null
-                stableBoardKey = null
-                stableBoardStreak = 0
             }
             ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         }
     }
-        private fun sampleYellowPct(
+        private fun isOppRingOnly(b: Bitmap): Boolean {
+        val w = b.width.toFloat()
+        val h = b.height.toFloat()
+        if (w <= h) return false
+        val bot = sampleYellowPct(b, w * 0.054f, h * 0.855f, w * 0.056f, h * 0.122f)
+        val top = sampleYellowPct(b, w * 0.054f, h * 0.018f, w * 0.056f, h * 0.122f)
+        return top >= 8f && bot < 2f
+    }
+
+    private fun sampleYellowPct(
         bmp: Bitmap,
         left: Float,
         top: Float,
@@ -877,6 +923,11 @@ class MakhosOverlayService : AccessibilityService() {
 
         val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
         if (!isValidBoardState(board)) return
+        if (isBettingMode() && ScreenCaptureService.isRunning &&
+            !boardHold.ready(buildMySig(board) + buildOppSig(board), 120L)
+        ) {
+            return
+        }
 
         // Reset ALL match-scoped trackers & Freed TT if a new match/rematch started
         val curPieceCount = countPieces(board)
@@ -909,8 +960,7 @@ class MakhosOverlayService : AccessibilityService() {
             prevBotClockThumb = null
             activeArrowRoles = emptyMap()
             lastSpokenOppCoords = null
-            stableBoardKey = null
-            stableBoardStreak = 0
+            boardHold.reset()
             botClockLockTicks = 0
             lastBotLockTickMs = 0L
             ourMoveSeenAtMs = 0L
@@ -956,8 +1006,6 @@ class MakhosOverlayService : AccessibilityService() {
                 lastSpokenMySig = null
                 lastCmdFrom = null
                 lastCmdTo = null
-                stableBoardKey = null
-                stableBoardStreak = 0
             }
             val shownMySig = lastSpokenMySig
             val from = lastCmdFrom
@@ -967,10 +1015,12 @@ class MakhosOverlayService : AccessibilityService() {
                 // Only our own move can put one of our pieces on a new square
                 val landed = mySig.indices.any { mySig[it] == 'p' && shownMySig[it] == '.' }
                 if (leftFrom || landed) {
-                    stopSpeakingNow() // cut speech on the first frame; latch only after two
-                    moveConfirmStreak++
-                    if (moveConfirmStreak >= 2) {
-                        moveConfirmStreak = 0
+                    stopSpeakingNow() // cut speech on the first frame; latch only after hold
+                    moveConfirmPending = true
+                    val confirmMs = if (isBettingMode() && ScreenCaptureService.isRunning) 100L else 900L
+                    if (moveConfirmHold.ready(mySig, confirmMs)) {
+                        moveConfirmPending = false
+                        moveConfirmHold.reset()
                         ourMoveSeenAtMs = now
                         if ((lastShownMove?.captures?.size ?: 0) < 2) clearOverlayArrow()
                     }
@@ -995,12 +1045,14 @@ class MakhosOverlayService : AccessibilityService() {
             (board[cmdTo.first][cmdTo.second] == MakhosEngine.P_MAN || board[cmdTo.first][cmdTo.second] == MakhosEngine.P_KING)
 
         if (weQuietMoved || weCaptured || executedSpokenCmd) {
-            moveConfirmStreak++
-            if (moveConfirmStreak < 2) {
+            moveConfirmPending = true
+            val confirmMs = if (isBettingMode() && ScreenCaptureService.isRunning) 100L else 900L
+            if (!moveConfirmHold.ready(mySig, confirmMs)) {
                 stopSpeakingNow()
                 return
             }
-            moveConfirmStreak = 0
+            moveConfirmPending = false
+            moveConfirmHold.reset()
             stopSpeakingNow()
             clearOverlayArrow()
             lastDrawnKey = null
@@ -1022,14 +1074,13 @@ class MakhosOverlayService : AccessibilityService() {
             lastSpokenMySig = null
             lastSpokenOppCoords = null
             lastShownMove = null
-            stableBoardKey = null
-            stableBoardStreak = 0
             lastOppSig = oppSig
             lastMyCount = myCount
             lastOppCount = oppCount
             return
         } else {
-            moveConfirmStreak = 0
+            moveConfirmPending = false
+            moveConfirmHold.reset()
         }
 
         // 2) If opponent's pieces genuinely changed, clear stale move locks immediately
@@ -1113,20 +1164,6 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
 
-        // Betting Mode 2-frame stability gate (~0.1s at 10 FPS): never search or redraw on a 1-frame
-        // mid-slide, mid-capture, or fade-in glitch!
-        if (isBettingMode()) {
-            if (boardKey == stableBoardKey) {
-                stableBoardStreak++
-            } else {
-                stableBoardKey = boardKey
-                stableBoardStreak = 1
-            }
-            if (stableBoardStreak < 2) {
-                return
-            }
-        }
-
         // Instant forced single move (0.01s) when Thai Checkers leaves only 1 legal move
         val forced = findSingleForcedMove(board)
         val pick = if (forced != null) {
@@ -1135,6 +1172,12 @@ class MakhosOverlayService : AccessibilityService() {
             selectMoveByPlayMode(board) ?: return
         }
         if (!autoRunning) return
+        if (isBettingMode() && ScreenCaptureService.isRunning) {
+            ScreenCaptureService.copyLatestFrameInto(probeBuf)?.let {
+                probeBuf = it
+                if (isOppRingOnly(it)) return
+            }
+        }
         val move = pick.move
         val justSecuredForcedWin = pick.isForcedWin && !wasForcedWin
         if (forced == null && pick.hasScore) {
@@ -1213,23 +1256,25 @@ class MakhosOverlayService : AccessibilityService() {
         cur: Set<Int>,
         prev: Set<Int>?,
         kings: MutableSet<Int>,
-        missing: HashMap<Int, Int>,
+        missing: HashMap<Int, Long>,
         forward: Int,
         promoRow: Int
     ): Set<Int> {
+        val now = SystemClock.uptimeMillis()
+        val missWindow = if (isBettingMode() && ScreenCaptureService.isRunning) 1500L else 5000L
         for (k in cur) missing.remove(k)
         var nextBase: Set<Int> = cur
         if (prev != null) {
             val removed = prev.filter { !cur.contains(it) }
             val added = cur.filter { !prev.contains(it) }
-            for (k in removed) missing[k] = (missing[k] ?: 0) + 1
+            for (k in removed) if (k !in missing) missing[k] = now
             if (removed.isNotEmpty()) {
                 if (added.size == 1) {
                     val to = added[0]
                     val toR = to / 8
                     val toC = to % 8
-                    val minMiss = removed.minOf { missing[it] ?: 0 }
-                    val movers = removed.filter { (missing[it] ?: 0) == minMiss }
+                    val newest = removed.maxOf { missing[it] ?: now }
+                    val movers = removed.filter { (missing[it] ?: now) == newest }
                     var manCanReach = false
                     for (from in movers) {
                         if (kings.contains(from)) continue
@@ -1253,7 +1298,7 @@ class MakhosOverlayService : AccessibilityService() {
                     if (isKing) kings.add(to)
                     kings.removeAll(removed.toSet())
                     for (k in removed) missing.remove(k)
-                } else if (removed.any { (missing[it] ?: 0) < 5 }) {
+                } else if (removed.any { now - (missing[it] ?: now) < missWindow }) {
                     nextBase = prev
                 } else {
                     kings.removeAll(removed.toSet())
@@ -1279,15 +1324,17 @@ class MakhosOverlayService : AccessibilityService() {
                     cur.add(key)
                     if (!seenStartOfGame && p == MakhosEngine.O_KING) {
                         voted.add(key)
-                        oppKingVotes[key] = (oppKingVotes[key] ?: 0) + 1
+                        if (key !in oppKingVotes) oppKingVotes[key] = SystemClock.uptimeMillis()
                     }
                 }
             }
         }
         oppKingVotes.keys.retainAll(voted)
         prevOppCoords = updateKings(cur, prevOppCoords, oppKingCoords, oppKingMissingStreak, 1, 7)
+        val nowVote = SystemClock.uptimeMillis()
+        val voteWindow = if (isBettingMode() && ScreenCaptureService.isRunning) 800L else 7000L
         for (k in voted) {
-            if ((oppKingVotes[k] ?: 0) >= 8) oppKingCoords.add(k)
+            if (oppKingVotes[k]?.let { nowVote - it >= voteWindow } == true) oppKingCoords.add(k)
         }
         for (k in cur) {
             board[k / 8][k % 8] = if (oppKingCoords.contains(k)) MakhosEngine.O_KING else MakhosEngine.O_MAN
@@ -1306,15 +1353,17 @@ class MakhosOverlayService : AccessibilityService() {
                     cur.add(key)
                     if (!seenStartOfGame && p == MakhosEngine.P_KING) {
                         voted.add(key)
-                        myKingVotes[key] = (myKingVotes[key] ?: 0) + 1
+                        if (key !in myKingVotes) myKingVotes[key] = SystemClock.uptimeMillis()
                     }
                 }
             }
         }
         myKingVotes.keys.retainAll(voted)
         prevMyCoords = updateKings(cur, prevMyCoords, myKingCoords, myKingMissingStreak, -1, 0)
+        val nowVote = SystemClock.uptimeMillis()
+        val voteWindow = if (isBettingMode() && ScreenCaptureService.isRunning) 800L else 7000L
         for (k in voted) {
-            if ((myKingVotes[k] ?: 0) >= 8) myKingCoords.add(k)
+            if (myKingVotes[k]?.let { nowVote - it >= voteWindow } == true) myKingCoords.add(k)
         }
         for (k in cur) {
             board[k / 8][k % 8] = if (myKingCoords.contains(k)) MakhosEngine.P_KING else MakhosEngine.P_MAN
@@ -1542,7 +1591,8 @@ class MakhosOverlayService : AccessibilityService() {
                 if ((r + c) % 2 != 1) continue
                 val cellX = boardLeft + c * cellW
                 val cellY = boardTop + r * cellH
-                val arrowRole = if (lastDrawnKey != null) (activeArrowRoles[r * 8 + c] ?: 0) else 0
+                val arrowVisible = lastDrawnKey != null || SystemClock.uptimeMillis() < arrowGhostUntilMs
+                val arrowRole = if (arrowVisible) (activeArrowRoles[r * 8 + c] ?: 0) else 0
                 board[r][c] = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, orange, arrowRole)
             }
         }
@@ -2439,8 +2489,10 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun clearOverlayArrow() {
+        if (lastDrawnKey != null) {
+            arrowGhostUntilMs = SystemClock.uptimeMillis() + 150L
+        }
         lastDrawnKey = null
-        activeArrowRoles = emptyMap()
         mainHandler.post {
             arrowOverlayView?.clearMovePath()
         }
