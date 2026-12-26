@@ -44,6 +44,7 @@ class MakhosOverlayService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { command -> mainHandler.post(command) }
     private val worker = Executors.newSingleThreadExecutor()
+    private val ponderExecutor = Executors.newSingleThreadExecutor()
 
     private lateinit var audioManager: AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -445,6 +446,7 @@ class MakhosOverlayService : AccessibilityService() {
         botClockLockTicks = 0
         lastBotLockTickMs = 0L
         ourMoveSeenAtMs = 0L
+        countRoseSinceMs = 0L
         boardHold.reset()
         oppTurnHold.reset()
         oppTrigHold.reset()
@@ -787,7 +789,9 @@ class MakhosOverlayService : AccessibilityService() {
                 lastShownMove = null
                 lastSpokenOppCoords = null
             }
-            ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
+            if (oppRingOnly || oppTurnStreak >= 2) {
+                ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
+            }
         }
     }
         private fun isOppRingOnly(b: Bitmap): Boolean {
@@ -966,6 +970,7 @@ class MakhosOverlayService : AccessibilityService() {
             botClockLockTicks = 0
             lastBotLockTickMs = 0L
             ourMoveSeenAtMs = 0L
+            countRoseSinceMs = 0L
             myKingMissingStreak.clear()
             oppKingMissingStreak.clear()
             seenStartOfGame = (curPieceCount >= 14)
@@ -1249,8 +1254,7 @@ class MakhosOverlayService : AccessibilityService() {
         topBg: FloatArray,
         botBg: FloatArray
     ) {
-        // In Betting Mode (10 FPS), never block the capture worker thread with opponent-turn UCI pondering
-        if (isBettingMode() || !FreedUciEngine.isReady()) return
+        if (!FreedUciEngine.isReady()) return
         val orange = lastKnownOrange ?: return
         val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
         if (!isValidBoardState(board)) return
@@ -1259,9 +1263,18 @@ class MakhosOverlayService : AccessibilityService() {
         val key = buildBoardKey(orange, board)
         if (key == lastPonderKey) return
         lastPonderKey = key
-        // Pre-fills Freed V2's 64 MB Hash table with opponent's replies & our counter-attacks!
-        val ponderMs = 380L
-        FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = ponderMs)
+        // Runs off the capture thread in ALL modes (including SPEED_BETTING) so 30 FPS stays instant,
+        // records our played move into legal-move history, and pre-warms Freed's 64 MB Hash table.
+        val snap = Array(8) { board[it].copyOf() }
+        val ponderMs = if (isBettingMode()) 2500L else 4000L
+        val gen = boardGen.get()
+        try {
+            ponderExecutor.execute {
+                if (autoRunning && gen == boardGen.get()) {
+                    FreedUciEngine.ponderPosition(snap, moveTimeMs = ponderMs)
+                }
+            }
+        } catch (_: Exception) { }
     }
         private fun updateKings(
         cur: Set<Int>,
@@ -1393,22 +1406,23 @@ class MakhosOverlayService : AccessibilityService() {
         }
         FreedUciEngine.setBookMode(bookMode)
 
-        // Tuned for fast, crisp mobile response with pre-warmed 64MB Hash from opponent-turn pondering:
+        // Tuned for maximum strength with pre-warmed 64MB Hash from background opponent-turn pondering.
+        // 6–7 piece endgames exceed TB5 and are tactically critical, so they receive >= midgame budget.
         val timeMs = when (currentThinkSpeed) {
             MainActivity.SPEED_BETTING -> when {
                 pieceCount <= 5 -> 80L    // TB5 Clockless solves in <5ms
-                pieceCount <= 7 -> 180L   // 2T + NNUE + 64MB Hash + TB5 = 16-19 ply
-                else -> 260L              // Opening Book <1ms; Midgame 15-18 ply in 0.26s
+                pieceCount <= 7 -> 360L   // 6–7 pieces (beyond TB5): deeper search + warm TT
+                else -> 320L              // Opening Book <1ms; Midgame with background ponder
             }
             MainActivity.SPEED_MAX -> when {
                 pieceCount <= 5 -> 550L   // TB5 solves instantly
-                pieceCount <= 7 -> 1100L
-                else -> 1700L             // Deep 20-25 ply search
+                pieceCount <= 7 -> 1850L  // 6–7 pieces gets full deep search
+                else -> 1700L             // Deep 20-25+ ply search
             }
             else -> when {
                 pieceCount <= 5 -> 280L   // TB5 instant
-                pieceCount <= 7 -> 500L
-                else -> 700L              // 4-thread Freed V2 @ 700ms + Ponder = 18-22 ply in <1.4s!
+                pieceCount <= 7 -> 800L   // 6–7 pieces gets >= midgame time
+                else -> 700L              // 2-4T Freed + background Ponder
             }
         }
 
@@ -2712,6 +2726,7 @@ class MakhosOverlayService : AccessibilityService() {
         FreedUciEngine.stopSearch()
         MakhosEngine.cancel()
         worker.shutdownNow()
+        ponderExecutor.shutdownNow()
         Thread({ FreedUciEngine.shutdown() }, "FreedUciShutdown").apply {
             isDaemon = true
             start()
