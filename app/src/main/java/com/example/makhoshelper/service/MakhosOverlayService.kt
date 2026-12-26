@@ -351,8 +351,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         scheduleNextPoll(if (isBettingMode() && ScreenCaptureService.isRunning) 80L else 250L)
     }
-
-    private fun stopAutoMode() {
+        private fun stopAutoMode() {
         autoRunning = false
         boardGen.incrementAndGet()
         FreedUciEngine.stopSearch()
@@ -366,7 +365,8 @@ class MakhosOverlayService : AccessibilityService() {
         detachOverlay()
         resetAllState()
     }
-        private fun resetAllState() {
+
+    private fun resetAllState() {
         prevThumb = null
         prevBotClockThumb = null
         prevTopClockThumb = null
@@ -428,7 +428,7 @@ class MakhosOverlayService : AccessibilityService() {
 
     private fun boardNum(r: Int, c: Int, playerOrange: Boolean, landscape: Boolean): Int {
         val idx = r * 4 + c / 2 + 1
-        // Both Online (landscape) & Bot (portrait): Orange uses 1..32 (top->bottom), White flips 32..1 (33 - idx).
+        // Both landscape & portrait: Orange uses 1..32 (top->bottom), White flips 32..1 (33 - idx).
         return if (playerOrange) idx else 33 - idx
     }
 
@@ -541,11 +541,11 @@ class MakhosOverlayService : AccessibilityService() {
         val cellW = boardW / 8f
         val cellH = boardH / 8f
 
-        // 0) Guard: stay silent outside GameIndy (checkerboard detector works on ALL 13 board skins!)
+        // 0) Guard: stay silent when no 8x8 checkerboard is visible (works across all board skins)
         //    Keep match memory (Kings, side color, forced-win, move lock, Freed 64MB Hash) intact for up to 2 minutes
         //    so swiping out briefly mid-game resumes seamlessly without losing tracked Kings or plans.
         val nowGuard = System.currentTimeMillis()
-        if (!isGameIndyBoard(bitmap, boardLeft, boardTop, cellW, cellH)) {
+        if (!isCheckerboardVisible(bitmap, boardLeft, boardTop, cellW, cellH)) {
             prevThumb = null
             prevBotClockThumb = null
             prevTopClockThumb = null
@@ -573,7 +573,7 @@ class MakhosOverlayService : AccessibilityService() {
         val botBg = estimateHalfBg(bitmap, boardLeft, boardTop, cellW, cellH, 4..7)
 
         // 1) Detect our turn using BOTH player timers (avatar yellow ring + clock tick) AND brackets:
-        //    - Online (landscape): top/bottom avatar yellow timer ring (instant) + top/bottom clock tick
+        //    - Landscape: top/bottom avatar yellow timer ring (instant) + top/bottom clock tick
         //      overrides stuck green brackets when opponent lags
         //    - Bot (portrait): bottom/top clock tick + green brackets
         val bracketCells = findGreenBracketCells(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
@@ -717,7 +717,8 @@ class MakhosOverlayService : AccessibilityService() {
             ponderOnOpponentTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
         }
     }
-        private fun sampleYellowPct(
+
+    private fun sampleYellowPct(
         bmp: Bitmap,
         left: Float,
         top: Float,
@@ -744,8 +745,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return if (total > 0) hits * 100f / total else 0f
     }
-
-    private fun isGameIndyBoard(
+        private fun isCheckerboardVisible(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1106,7 +1106,8 @@ class MakhosOverlayService : AccessibilityService() {
             speak(speech)
         }
     }
-        private fun ponderOnOpponentTurn(
+
+    private fun ponderOnOpponentTurn(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1129,8 +1130,7 @@ class MakhosOverlayService : AccessibilityService() {
         val ponderMs = 380L
         FreedUciEngine.findBestMove(board, isPlayerTurn = false, moveTimeMs = ponderMs)
     }
-
-    private fun applyOpponentKingTracking(board: Array<IntArray>) {
+        private fun applyOpponentKingTracking(board: Array<IntArray>) {
         val curOpp = HashSet<Int>()
         val rawKingKeys = HashSet<Int>()
         for (r in 0..7) {
@@ -1500,7 +1500,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return if (quiets.size == 1) quiets[0] else null
     }
-        private fun readBoard(
+
+    private fun readBoard(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1523,8 +1524,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return board
     }
-
-    private fun findGreenBracketCells(
+        private fun findGreenBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1811,7 +1811,8 @@ class MakhosOverlayService : AccessibilityService() {
         if (topTrayOra >= 5.0f && botTrayOra < 2.5f) return true
         return null
     }
-        private fun detectPlayerOrangeFromBoard(
+
+    private fun detectPlayerOrangeFromBoard(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1850,8 +1851,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return null
     }
-
-    private fun sampleRectThumb(
+        private fun sampleRectThumb(
         bmp: Bitmap,
         left: Float,
         top: Float,
@@ -1958,7 +1958,7 @@ class MakhosOverlayService : AccessibilityService() {
         return out
     }
 
-    // 8x8 RGB templates (0xRRGGBB) built from real GameIndy bottle-cap screenshots
+    // 8x8 RGB piece templates (0xRRGGBB)
     private val T_OM = intArrayOf(
         0x9C5D3D, 0x9E6040, 0xA4643F, 0xAD673A, 0xAF683A, 0xA86F44, 0xA16F48, 0xA2724C,
         0xA66544, 0xB16E47, 0xBE7948, 0xCA8E5D, 0xCA905E, 0xBD804D, 0xAE7548, 0xA97951,
@@ -2194,7 +2194,7 @@ class MakhosOverlayService : AccessibilityService() {
                     (bl > 95 && g > 95 && (bl - r) > 20 && (g - r) > 15) ||
                     (r > 130 && bl > 65 && (r - g) > 35)
                 )
-                val isSmokeOrSpark = (r > 210 && g > 190 && bl < 80) || isOverlayArrowPixel(r, g, bl) || isArrowFringe
+                val isSmokeOrSpark = isOverlayArrowPixel(r, g, bl) || isArrowFringe
                 if (!isSmokeOrSpark) {
                     val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
 
@@ -2224,7 +2224,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
 
         if (total == 0) return MakhosEngine.EMPTY
-        if (bgDiff * 100f / total < 45f) return MakhosEngine.EMPTY
+        val bgDiffPct = bgDiff * 100f / total
+        if (bgDiffPct < 45f) return MakhosEngine.EMPTY
 
         val whitePct = whiteCnt * 100f / total
         val tealPct = tealCnt * 100f / total
@@ -2252,7 +2253,7 @@ class MakhosOverlayService : AccessibilityService() {
         val maxW = max(sWM, sWK)
 
         // Reject fading capture explosion smoke/burn marks so they never become phantom opponent pieces
-        if (orangePct < 5.0f && tealPct < 2.0f && maxW < 0.65f && (meanLum < 105.0 || centerLumStd < 18.0) && meanSat > 45.0) {
+        if (bgDiffPct < 80f && orangePct < 5.0f && tealPct < 2.0f && maxW < 0.65f && (meanLum < 105.0 || centerLumStd < 18.0) && meanSat > 45.0) {
             return MakhosEngine.EMPTY
         }
 
