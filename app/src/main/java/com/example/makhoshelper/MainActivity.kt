@@ -245,7 +245,7 @@ class MainActivity : AppCompatActivity() {
             iconSymbol = "♟",
             iconBgHex = "#292214",
             iconColorHex = "#E5B84B",
-            title = "หมากฮอสไทย (GameIndy)",
+            title = "หมากฮอสไทย (ราชันย์)",
             subtitle = "Freed V2 AI • 3 สไตล์ + โหมดมหากษัตริย์เส้นบอกเรียลไทม์",
             badgeText = "พร้อมใช้งาน",
             isReady = true
