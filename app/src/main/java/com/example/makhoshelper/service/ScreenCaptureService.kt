@@ -10,9 +10,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -20,6 +22,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
@@ -39,27 +42,30 @@ class ScreenCaptureService : Service() {
         var isRunning: Boolean = false
             private set
 
+        private const val MIN_FRAME_MS = 33L
         private val frameLock = Any()
         private var latestFrame: Bitmap? = null
+        private var latestWidth = 0
 
-        fun copyLatestFrame(): Bitmap? {
+        @Volatile
+        var frameSeq: Long = 0L
+            private set
+
+        fun copyLatestFrameInto(dst: Bitmap?): Bitmap? {
             synchronized(frameLock) {
                 val src = latestFrame ?: return null
-                if (src.isRecycled) return null
+                if (src.isRecycled || latestWidth <= 0 || src.height <= 0) return null
                 return try {
-                    src.copy(Bitmap.Config.ARGB_8888, false)
+                    val out = if (dst != null && !dst.isRecycled && dst.width == latestWidth && dst.height == src.height) {
+                        dst
+                    } else {
+                        if (dst != null && !dst.isRecycled) dst.recycle()
+                        Bitmap.createBitmap(latestWidth, src.height, Bitmap.Config.ARGB_8888)
+                    }
+                    Canvas(out).drawBitmap(src, 0f, 0f, null)
+                    out
                 } catch (_: Exception) {
                     null
-                }
-            }
-        }
-
-        private fun updateLatestFrame(newBitmap: Bitmap) {
-            synchronized(frameLock) {
-                val old = latestFrame
-                latestFrame = newBitmap
-                if (old != null && old !== newBitmap && !old.isRecycled) {
-                    old.recycle()
                 }
             }
         }
@@ -68,6 +74,8 @@ class ScreenCaptureService : Service() {
             synchronized(frameLock) {
                 val old = latestFrame
                 latestFrame = null
+                latestWidth = 0
+                frameSeq++
                 if (old != null && !old.isRecycled) {
                     old.recycle()
                 }
@@ -96,7 +104,7 @@ class ScreenCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private var scratchBitmap: Bitmap? = null
+    private var pendingImage: Image? = null
 
     private var currentWidth = 0
     private var currentHeight = 0
@@ -187,7 +195,7 @@ class ScreenCaptureService : Service() {
 
         val notif = builder
             .setContentTitle("nxaim0zq • โหมดมหากษัตริย์")
-            .setContentText("กำลังอ่านกระดานเรียลไทม์ (10 FPS)")
+            .setContentText("กำลังอ่านกระดานเรียลไทม์ (30 FPS)")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()
@@ -226,7 +234,7 @@ class ScreenCaptureService : Service() {
         currentDpi = dpi
 
         val oldReader = imageReader
-        val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
         newReader.setOnImageAvailableListener({ reader ->
             onImageAvailable(reader)
         }, handler)
@@ -263,7 +271,22 @@ class ScreenCaptureService : Service() {
             }
         }
 
+        captureHandler?.removeCallbacks(publishPending)
+        try { pendingImage?.close() } catch (_: Exception) { }
+        pendingImage = null
         try { oldReader?.close() } catch (_: Exception) { }
+    }
+
+    private val publishPending = Runnable {
+        val image = pendingImage ?: return@Runnable
+        pendingImage = null
+        lastFrameCopyMs = SystemClock.uptimeMillis()
+        try {
+            publish(image)
+        } catch (_: Exception) {
+        } finally {
+            try { image.close() } catch (_: Exception) { }
+        }
     }
 
     private fun onImageAvailable(reader: ImageReader) {
@@ -273,49 +296,53 @@ class ScreenCaptureService : Service() {
             null
         } ?: return
 
-        try {
-            val now = System.currentTimeMillis()
-            if (now - lastFrameCopyMs < 75L) return
-            lastFrameCopyMs = now
+        try { pendingImage?.close() } catch (_: Exception) { }
+        pendingImage = image
+        val handler = captureHandler
+        if (handler == null) {
+            try { pendingImage?.close() } catch (_: Exception) { }
+            pendingImage = null
+            return
+        }
+        handler.removeCallbacks(publishPending)
+        val wait = lastFrameCopyMs + MIN_FRAME_MS - SystemClock.uptimeMillis()
+        if (wait <= 0L) publishPending.run() else handler.postDelayed(publishPending, wait)
+    }
 
-            val imgW = image.width
-            val imgH = image.height
-            if (imgW <= 0 || imgH <= 0) return
-
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            if (pixelStride <= 0) return
-            val rowPadding = rowStride - pixelStride * imgW
-            val paddedW = imgW + rowPadding / pixelStride
-
-            var scratch = scratchBitmap
-            if (scratch == null || scratch.isRecycled || scratch.width != paddedW || scratch.height != imgH) {
-                if (scratch != null && !scratch.isRecycled) scratch.recycle()
-                scratch = Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888)
-                scratchBitmap = scratch
+    private fun publish(image: Image) {
+        val imgW = image.width
+        val imgH = image.height
+        if (imgW <= 0 || imgH <= 0) return
+        val plane = image.planes[0]
+        if (plane.pixelStride <= 0) return
+        val paddedW = plane.rowStride / plane.pixelStride
+        val buffer = plane.buffer
+        buffer.rewind()
+        synchronized(frameLock) {
+            var dst = latestFrame
+            if (dst == null || dst.isRecycled || dst.width != paddedW || dst.height != imgH) {
+                if (dst != null && !dst.isRecycled) dst.recycle()
+                dst = Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888)
+                latestFrame = dst
             }
-
-            buffer.rewind()
-            scratch.copyPixelsFromBuffer(buffer)
-
-            val cleanFrame = if (paddedW == imgW) {
-                scratch.copy(Bitmap.Config.ARGB_8888, false)
-            } else {
-                Bitmap.createBitmap(scratch, 0, 0, imgW, imgH)
-            }
-            if (cleanFrame != null) {
-                updateLatestFrame(cleanFrame)
-            }
-        } catch (_: Exception) {
-        } finally {
-            try { image.close() } catch (_: Exception) { }
+            dst.copyPixelsFromBuffer(buffer)
+            latestWidth = imgW
+            frameSeq++
         }
     }
 
     private fun releaseCaptureResources() {
         isRunning = false
+        val thread = captureThread
+        captureThread = null
+        captureHandler?.removeCallbacksAndMessages(null)
+        captureHandler = null
+        try { thread?.quitSafely() } catch (_: Exception) { }
+        if (thread != null && thread !== Thread.currentThread()) {
+            try { thread.join(300) } catch (_: InterruptedException) { }
+        }
+        try { pendingImage?.close() } catch (_: Exception) { }
+        pendingImage = null
         try { virtualDisplay?.release() } catch (_: Exception) { }
         virtualDisplay = null
         try { imageReader?.close() } catch (_: Exception) { }
@@ -323,12 +350,6 @@ class ScreenCaptureService : Service() {
         try { mediaProjection?.unregisterCallback(projectionCallback) } catch (_: Exception) { }
         try { mediaProjection?.stop() } catch (_: Exception) { }
         mediaProjection = null
-        try { captureThread?.quitSafely() } catch (_: Exception) { }
-        captureThread = null
-        captureHandler = null
-        val sb = scratchBitmap
-        scratchBitmap = null
-        if (sb != null && !sb.isRecycled) sb.recycle()
         currentWidth = 0
         currentHeight = 0
         clearLatestFrame()
