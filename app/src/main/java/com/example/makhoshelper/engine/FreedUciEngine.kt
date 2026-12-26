@@ -36,6 +36,15 @@ object FreedUciEngine {
     @Volatile private var initialized = false
     @Volatile private var searching = false
     @Volatile private var activeSearchReq = 0
+    @Volatile private var activeIsPlayerTurn = false
+
+    // Legal-move history tracker for repetition & 80-ply draw-clock awareness
+    private val historyLock = Any()
+    private var histBaseFen: String? = null
+    private var histLastBoard: Array<IntArray>? = null
+    private var histLastTurn: Boolean? = null
+    private val histMoves = ArrayList<String>()
+    private val histFenCounts = HashMap<String, Int>()
     private val reqLock = Any()
     private var latestKey: String? = null
     private var doneKey: String? = null
@@ -130,6 +139,7 @@ object FreedUciEngine {
     }
 
     fun newGame() {
+        resetHistory()
         synchronized(reqLock) {
             latestKey = null
             latestReq.incrementAndGet()
@@ -137,6 +147,16 @@ object FreedUciEngine {
         }
         clearSearchCache()
         controlExecutor.execute { newGameBlocking() }
+    }
+
+    fun resetHistory() {
+        synchronized(historyLock) {
+            histBaseFen = null
+            histLastBoard = null
+            histLastTurn = null
+            histMoves.clear()
+            histFenCounts.clear()
+        }
     }
 
     private fun newGameBlocking() {
@@ -391,9 +411,8 @@ object FreedUciEngine {
                 return false
             }
 
-            // 2 threads avoids tail-latency stalls across Android big.LITTLE cores, and 64 MB Hash avoids LMK.
-            val cores = Runtime.getRuntime().availableProcessors()
-            val threads = cores.coerceIn(1, 2)
+            // One thread per non-little core (2..4) avoids stalls on little cores; 64 MB Hash avoids LMK.
+            val threads = searchThreads()
             setOpt(w, "Threads", threads.toString())
             setOpt(w, "Hash", "64")
             if (options.contains("Rules")) {
@@ -454,6 +473,22 @@ object FreedUciEngine {
         }
     }
 
+    private fun searchThreads(): Int {
+        val cores = Runtime.getRuntime().availableProcessors()
+        val maxFreqs = (0 until cores).mapNotNull { i ->
+            try {
+                File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq").readText().trim().toLong()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val slowest = maxFreqs.minOrNull() ?: 0L
+        val fast = maxFreqs.count { it > slowest }
+        // Unknown or identical clocks: treat every core as usable
+        val usable = if (fast > 0) fast else cores
+        return usable.coerceIn(2, 4).coerceAtMost(cores)
+    }
+
     private fun send(w: BufferedWriter, cmd: String) {
         synchronized(w) {
             w.write(cmd)
@@ -501,6 +536,93 @@ object FreedUciEngine {
         return r to c
     }
 
+    private fun rcToSq(r: Int, c: Int): Int = r * 4 + c / 2 + 1
+
+    private fun boardsEqual(a: Array<IntArray>, b: Array<IntArray>): Boolean {
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 == 1 && a[r][c] != b[r][c]) return false
+            }
+        }
+        return true
+    }
+
+    private fun applyMove(board: Array<IntArray>, m: MakhosEngine.Move, isPlayerTurn: Boolean): Array<IntArray> {
+        val next = Array(8) { board[it].copyOf() }
+        val moving = next[m.fromRow][m.fromCol]
+        next[m.fromRow][m.fromCol] = MakhosEngine.EMPTY
+        for ((cr, cc) in m.captures) {
+            next[cr][cc] = MakhosEngine.EMPTY
+        }
+        val promoRow = if (isPlayerTurn) 0 else 7
+        val placed = when {
+            isPlayerTurn && moving == MakhosEngine.P_MAN && m.toRow == promoRow -> MakhosEngine.P_KING
+            !isPlayerTurn && moving == MakhosEngine.O_MAN && m.toRow == promoRow -> MakhosEngine.O_KING
+            else -> moving
+        }
+        next[m.toRow][m.toCol] = placed
+        return next
+    }
+
+    private fun formatUciMove(m: MakhosEngine.Move): String {
+        val sep = if (m.captures.isNotEmpty()) "x" else "-"
+        return if (m.path.size >= 2) {
+            m.path.joinToString(sep) { rcToSq(it.first, it.second).toString() }
+        } else {
+            "${rcToSq(m.fromRow, m.fromCol)}$sep${rcToSq(m.toRow, m.toCol)}"
+        }
+    }
+
+    private data class PositionState(val positionCmd: String, val historySensitive: Boolean)
+
+    /**
+     * Tracks legal move history for repetition and 80-ply draw avoidance.
+     * Appends a move ONLY when the new board matches an exact legal move from the previous board;
+     * otherwise resets cleanly to a fresh FEN so a missed frame never corrupts history.
+     */
+    private fun syncAndBuildPosition(board: Array<IntArray>, isPlayerTurn: Boolean, currentFen: String): PositionState {
+        synchronized(historyLock) {
+            val prevBoard = histLastBoard
+            val prevTurn = histLastTurn
+            val baseFen = histBaseFen
+            if (prevBoard != null && prevTurn != null && baseFen != null) {
+                if (prevTurn == isPlayerTurn && boardsEqual(board, prevBoard)) {
+                    val cmd = if (histMoves.isEmpty()) "position fen $baseFen" else "position fen $baseFen moves ${histMoves.joinToString(" ")}"
+                    val repCount = histFenCounts[currentFen] ?: 1
+                    return PositionState(cmd, repCount > 1 || histMoves.size >= 50)
+                }
+                if (prevTurn != isPlayerTurn && histMoves.size < 200) {
+                    val legalFromPrev = generateLegalMoves(prevBoard, prevTurn)
+                    var matchedUci: String? = null
+                    for (m in legalFromPrev) {
+                        val after = applyMove(prevBoard, m, prevTurn)
+                        if (boardsEqual(after, board)) {
+                            matchedUci = formatUciMove(m)
+                            break
+                        }
+                    }
+                    if (matchedUci != null) {
+                        histMoves.add(matchedUci)
+                        histLastBoard = Array(8) { board[it].copyOf() }
+                        histLastTurn = isPlayerTurn
+                        val newCount = (histFenCounts[currentFen] ?: 0) + 1
+                        histFenCounts[currentFen] = newCount
+                        val cmd = "position fen $baseFen moves ${histMoves.joinToString(" ")}"
+                        return PositionState(cmd, newCount > 1 || histMoves.size >= 50)
+                    }
+                }
+            }
+            // Fresh match or skipped ply: reset cleanly to current FEN
+            histBaseFen = currentFen
+            histLastBoard = Array(8) { board[it].copyOf() }
+            histLastTurn = isPlayerTurn
+            histMoves.clear()
+            histFenCounts.clear()
+            histFenCounts[currentFen] = 1
+            return PositionState("position fen $currentFen", false)
+        }
+    }
+
     private fun rebootInBackground() {
         if (!booting.compareAndSet(false, true)) return
         Thread({
@@ -519,13 +641,42 @@ object FreedUciEngine {
         return searchBestMove(board, isPlayerTurn, moveTimeMs)?.move
     }
 
+    /**
+     * Background opponent-turn pondering: records our just-played move into legal-move history
+     * and pre-warms Freed's 64 MB Hash table. Never interrupts an active player search and yields
+     * immediately when searchBestMove() starts on our turn.
+     */
+    fun ponderPosition(board: Array<IntArray>, moveTimeMs: Long = 2500L) {
+        if (!isReady()) return
+        if (searching && activeIsPlayerTurn) return
+        val snap = Array(8) { board[it].copyOf() }
+        val fen = buildFen(snap, isPlayerTurn = false)
+        val posState = syncAndBuildPosition(snap, isPlayerTurn = false, currentFen = fen)
+        val legalMoves = generateLegalMoves(snap, isPlayer = false)
+        if (legalMoves.isEmpty()) return
+
+        val ponderKey = "PONDER|$fen|$moveTimeMs"
+        val id = synchronized(reqLock) {
+            if (searching && activeIsPlayerTurn) return
+            if (ponderKey == latestKey) return
+            latestKey = ponderKey
+            latestReq.incrementAndGet().also { stopSearchInternal() }
+        }
+
+        synchronized(this) {
+            if (id != latestReq.get() || !isReady()) return
+            runSearchOnce(snap, isPlayerTurn = false, moveTimeMs = moveTimeMs, reqId = id, fen = fen, positionCmd = posState.positionCmd, mode = currentBookMode, legalMoves = legalMoves)
+        }
+    }
+
     fun searchBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 1200L): SearchResult? {
         val arrivedAtMs = SystemClock.elapsedRealtime()
         val snap = Array(8) { board[it].copyOf() }
         val fen = buildFen(snap, isPlayerTurn)
+        val posState = syncAndBuildPosition(snap, isPlayerTurn, fen)
         val mode = currentBookMode
-        val cacheable = (mode != "sharp-varied")
-        val cacheKey = "$fen|$mode|$moveTimeMs"
+        val cacheable = (mode != "sharp-varied") && !posState.historySensitive
+        val cacheKey = if (posState.historySensitive) "$fen|$mode|$moveTimeMs|h${posState.positionCmd.length}" else "$fen|$mode|$moveTimeMs"
 
         // Issue or deduplicate request ID up front so cache hits and forced moves also cancel stale searches
         val id = synchronized(reqLock) {
@@ -561,7 +712,7 @@ object FreedUciEngine {
             }
             val result =
                 if (isReady()) {
-                    runSearchOnce(snap, isPlayerTurn, moveTimeMs, id, fen, mode, legalMoves)
+                    runSearchOnce(snap, isPlayerTurn, moveTimeMs, id, fen, posState.positionCmd, mode, legalMoves)
                 } else {
                     null
                 }
@@ -582,6 +733,7 @@ object FreedUciEngine {
         moveTimeMs: Long,
         reqId: Int,
         fen: String,
+        positionCmd: String,
         mode: String,
         legalMoves: List<MakhosEngine.Move>
     ): SearchResult? {
@@ -597,9 +749,10 @@ object FreedUciEngine {
                 appliedBookMode = mode
             }
 
-            send(w, "position fen $fen")
+            send(w, positionCmd)
             synchronized(w) {
                 activeSearchReq = reqId
+                activeIsPlayerTurn = isPlayerTurn
                 searching = true
                 w.write("go movetime $moveTimeMs\n")
                 if (reqId != latestReq.get()) {
@@ -735,6 +888,7 @@ object FreedUciEngine {
                 synchronized(w) {
                     finished.set(true)
                     searching = false
+                    activeIsPlayerTurn = false
                     if (activeSearchReq == reqId) {
                         activeSearchReq = 0
                     }
