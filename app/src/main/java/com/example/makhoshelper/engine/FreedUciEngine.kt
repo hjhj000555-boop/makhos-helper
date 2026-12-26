@@ -802,7 +802,6 @@ object FreedUciEngine {
             }
             val parsedSet = parsedCaptures.toSet()
             val matched = candidates.firstOrNull { it.path == path }
-                ?: candidates.singleOrNull()
                 ?: candidates.firstOrNull { it.captures.toSet() == parsedSet }
                 ?: run {
                     Log.w(TAG, "Freed illegal/ambiguous bestmove '$tok' for fen=$fen")
