@@ -1,0 +1,78 @@
+package com.example.makhoshelper.service
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import kotlin.math.max
+
+/**
+ * บอกทิศเลขช่องจากเลขที่พิมพ์บนกระดาน โดยดูแค่ว่าเป็นเลข 1 หรือ 2 หลัก
+ * ไม่ขึ้นกับสกินหมากเลย
+ * คืน true = เลขแบบ orange (1..32 บนลงล่าง), false = แบบ white (32..1), null = ไม่ชัด
+ */
+object BoardNumberReader {
+    private const val TWO_DIGIT_WIDTH = 0.23f
+
+    fun detectOrange(
+        bmp: Bitmap,
+        boardLeft: Float,
+        boardTop: Float,
+        cellW: Float,
+        cellH: Float,
+        isEmpty: (Int, Int) -> Boolean
+    ): Boolean? {
+        var orangeHits = 0
+        var whiteHits = 0
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1 || !isEmpty(r, c)) continue
+                val idx = r * 4 + c / 2 + 1
+                val orangeTwo = idx >= 10
+                val whiteTwo = 33 - idx >= 10
+                if (orangeTwo == whiteTwo) continue
+                val width = labelWidth(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)
+                    ?: continue
+                if ((width >= TWO_DIGIT_WIDTH) == orangeTwo) orangeHits++ else whiteHits++
+            }
+        }
+        val total = orangeHits + whiteHits
+        if (total < 2) return null
+        return when {
+            orangeHits >= total * 0.8f -> true
+            whiteHits >= total * 0.8f -> false
+            else -> null
+        }
+    }
+
+    /** ความกว้างตัวเลขมุมขวาบน เป็นสัดส่วนของช่อง */
+    private fun labelWidth(bmp: Bitmap, cellX: Float, cellY: Float, cellW: Float, cellH: Float): Float? {
+        fun lum(u: Float, v: Float): Float {
+            val x = (cellX + cellW * u).toInt().coerceIn(0, bmp.width - 1)
+            val y = (cellY + cellH * v).toInt().coerceIn(0, bmp.height - 1)
+            val p = bmp.getPixel(x, y)
+            return 0.299f * Color.red(p) + 0.587f * Color.green(p) + 0.114f * Color.blue(p)
+        }
+        // พื้นไม้อ้างอิงจากมุมซ้ายบนของช่องเดียวกัน
+        var bg = 0f
+        for (i in 0 until 8) for (j in 0 until 8) bg += lum(0.08f + 0.035f * i, 0.07f + 0.033f * j)
+        bg /= 64f
+
+        var first = -1
+        var last = -1
+        val cols = 44
+        for (i in 0 until cols) {
+            val u = 0.50f + 0.50f * (i + 0.5f) / cols
+            var bright = 0
+            for (j in 0 until 24) {
+                if (lum(u, 0.05f + 0.28f * (j + 0.5f) / 24) - bg > 40f) bright++
+            }
+            // คอลัมน์ที่สว่างเกือบทั้งแถบคือขอบช่องข้างๆ ไม่ใช่ตัวเลข
+            if (bright in 2..21) {
+                if (first < 0) first = i
+                last = i
+            }
+        }
+        if (first < 0) return null
+        val width = max(1, last - first + 1) * 0.50f / cols
+        return if (width < 0.06f) null else width
+    }
+}
