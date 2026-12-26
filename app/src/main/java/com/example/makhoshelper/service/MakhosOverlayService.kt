@@ -107,6 +107,9 @@ class MakhosOverlayService : AccessibilityService() {
     private var ourMoveSeenAtMs = 0L
     // First frame where a side showed MORE pieces than at the last suggestion (0 = none)
     private var countRoseSinceMs = 0L
+    // Non-zero while our-turn frames keep failing to produce a valid board
+    private var invalidSinceMs = 0L
+    private var lastLabelReadAtMs = 0L
     private val myKingMissingStreak = HashMap<Int, Long>()
     private val oppKingMissingStreak = HashMap<Int, Long>()
 
@@ -129,6 +132,12 @@ class MakhosOverlayService : AccessibilityService() {
     private val oppTurnHold = Hold()
     private val oppTrigHold = Hold()
     private val moveConfirmHold = Hold()
+    private val ponderHold = Hold()
+    private val sides = PieceSideClassifier(
+        loadSkin = { prefs.getString("my_skin_hist", null) },
+        saveSkin = { prefs.edit().putString("my_skin_hist", it).apply() },
+        isArrow = { r, g, b -> isOverlayArrowPixel(r, g, b) }
+    )
 
     private var frameBuf: Bitmap? = null
     private var probeBuf: Bitmap? = null
@@ -448,10 +457,14 @@ class MakhosOverlayService : AccessibilityService() {
         lastBotLockTickMs = 0L
         ourMoveSeenAtMs = 0L
         countRoseSinceMs = 0L
+        invalidSinceMs = 0L
+        lastLabelReadAtMs = 0L
         boardHold.reset()
         oppTurnHold.reset()
         oppTrigHold.reset()
         seenSeq = -1L
+        sides.reset()
+        ponderHold.reset()
         lastProcessAtMs = 0L
         myKingMissingStreak.clear()
         oppKingMissingStreak.clear()
@@ -622,6 +635,7 @@ class MakhosOverlayService : AccessibilityService() {
             oppMoveTriggerStreak = 0
             oppTrigHold.reset()
             ourMoveSeenAtMs = 0L
+            invalidSinceMs = 0L
             boardHold.reset()
             oppTurnHold.reset()
             oppTrigHold.reset()
@@ -633,6 +647,7 @@ class MakhosOverlayService : AccessibilityService() {
                 resetAllState()
             } else if (nowGuard - leftBoardAtMs >= 1500L) {
                 // Drop the old suggestion, otherwise a new board looks like "our piece already moved"
+                sides.allowReEnroll()
                 lastSpokenKey = null
                 lastSpokenMySig = null
                 lastCmdFrom = null
@@ -710,11 +725,10 @@ class MakhosOverlayService : AccessibilityService() {
         val topClockActive = (lastTopClockTickAtMs > 0L && nowClock - lastTopClockTickAtMs <= 1650L)
 
         // Instant board-change turn trigger for Betting Mode (works in ~0.15s even with ZERO green brackets!)
-        val knownOrange = lastKnownOrange
         val refOppSig = waitingOppBoardSig ?: lastOppSig
-        if (isBettingMode() && knownOrange != null && refOppSig != null && (!botClockActive || waitingOppBoardSig != null)) {
-            val probeBoard = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, knownOrange)
-            if (isValidBoardState(probeBoard)) {
+        if (isBettingMode() && sides.ready && refOppSig != null && (!botClockActive || waitingOppBoardSig != null)) {
+            val probeBoard = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
+            if (probeBoard != null && isValidBoardState(probeBoard)) {
                 val probeOppSig = buildOppSig(probeBoard)
                 if (probeOppSig != refOppSig) {
                     if (oppTrigHold.ready(probeOppSig, 100L)) {
@@ -781,6 +795,7 @@ class MakhosOverlayService : AccessibilityService() {
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape, ourRingLit)
         } else {
             stopSpeakingNow()
+            invalidSinceMs = 0L
             oppTurnStreak++
             if (oppRingOnly || oppTurnHold.ready("opp", 120L)) {
                 boardHold.reset()
@@ -941,11 +956,19 @@ class MakhosOverlayService : AccessibilityService() {
         landscape: Boolean,
         ourRingLit: Boolean
     ) {
-        val orange = detectPlayerOrangeSafe(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
-        lastKnownOrange = orange
-
-        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
-        if (!isValidBoardState(board)) return
+        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells)
+        if (board == null || !isValidBoardState(board)) {
+            // Watchdog: never stay silent forever on wrong prototypes
+            if (invalidSinceMs == 0L) {
+                invalidSinceMs = now
+            } else if (now - invalidSinceMs >= 3000L) {
+                Log.w("MakhosOverlay", "invalid board for 3s, re-learning sides")
+                sides.reset()
+                invalidSinceMs = 0L
+            }
+            return
+        }
+        invalidSinceMs = 0L
         if (isBettingMode() && ScreenCaptureService.isRunning &&
             !boardHold.ready(buildMySig(board) + buildOppSig(board), 120L)
         ) {
@@ -1000,9 +1023,24 @@ class MakhosOverlayService : AccessibilityService() {
         }
         prevPieceCount = curPieceCount
 
+        // orange is only used for spoken square numbers. Read it from the printed labels
+        // (skin-independent) after the rematch reset; never lock a colour-based guess.
+        if (lastKnownOrange == null || now - lastLabelReadAtMs >= 1000L) {
+            lastLabelReadAtMs = now
+            val arrowOn = lastDrawnKey != null
+            BoardNumberReader.detectOrange(bitmap, boardLeft, boardTop, cellW, cellH) { r, c ->
+                board[r][c] == MakhosEngine.EMPTY && !(arrowOn && activeArrowRoles.containsKey(r * 8 + c))
+            }?.let { lastKnownOrange = it }
+        }
+        val orange = lastKnownOrange
+            ?: detectPlayerOrangeSafe(bitmap, boardLeft, boardTop, cellW, cellH, bracketCells)
+
+        if (sides.consumeChanged()) swapKingTracking()
+
         // Skin-independent King trackers for BOTH sides (100% accurate on all custom cap skins!)
         applyOpponentKingTracking(board)
         applyMyKingTracking(board)
+        sides.learnKings(myKingCoords, oppKingCoords)
 
         val oppSig = buildOppSig(board)
         val mySig = buildMySig(board)
@@ -1268,9 +1306,14 @@ class MakhosOverlayService : AccessibilityService() {
         botBg: FloatArray
     ) {
         if (!FreedUciEngine.isReady()) return
-        val orange = lastKnownOrange ?: return
-        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, orange)
+        val orange = lastKnownOrange ?: true // only part of the dedupe key here
+        val board = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg) ?: return
         if (!isValidBoardState(board)) return
+        // ห้ามป้อนเฟรมกลางแอนิเมชันเข้าตัวติดตามฮอส
+        if (isBettingMode() && ScreenCaptureService.isRunning &&
+            !ponderHold.ready(buildMySig(board) + buildOppSig(board), 120L)
+        ) return
+        if (sides.consumeChanged()) swapKingTracking()
         applyOpponentKingTracking(board)
         applyMyKingTracking(board)
         val key = buildBoardKey(orange, board)
@@ -1348,6 +1391,22 @@ class MakhosOverlayService : AccessibilityService() {
             if (k / 8 == promoRow) kings.add(k)
         }
         return nextBase
+    }
+
+    /** Sides were labelled the wrong way round: move each King set to its real owner. */
+    private fun swapKingTracking() {
+        val wasMine = HashSet(myKingCoords)
+        // Drop entries the wrong labelling "promoted" merely for standing on their own home row
+        myKingCoords.clear()
+        myKingCoords.addAll(oppKingCoords.filter { it / 8 != 7 })
+        oppKingCoords.clear()
+        oppKingCoords.addAll(wasMine.filter { it / 8 != 0 })
+        myKingVotes.clear()
+        oppKingVotes.clear()
+        myKingMissingStreak.clear()
+        oppKingMissingStreak.clear()
+        prevMyCoords = null
+        prevOppCoords = null
     }
 
     private fun applyOpponentKingTracking(board: Array<IntArray>) {
@@ -1520,19 +1579,39 @@ class MakhosOverlayService : AccessibilityService() {
         cellH: Float,
         topBg: FloatArray,
         botBg: FloatArray,
-        orange: Boolean
-    ): Array<IntArray> {
+        bracketCells: List<Pair<Int, Int>> = emptyList()
+    ): Array<IntArray>? {
         val board = Array(8) { IntArray(8) { MakhosEngine.EMPTY } }
+        val occ = ArrayList<Int>(16)
+        val feats = arrayOfNulls<FloatArray>(64)
+        val masked = HashSet<Int>()
+        val arrowVisible = lastDrawnKey != null || SystemClock.uptimeMillis() < arrowGhostUntilMs
         for (r in 0..7) {
             val bg = if (r <= 3) topBg else botBg
             for (c in 0..7) {
                 if ((r + c) % 2 != 1) continue
+                val k = r * 8 + c
                 val cellX = boardLeft + c * cellW
                 val cellY = boardTop + r * cellH
-                val arrowVisible = lastDrawnKey != null || SystemClock.uptimeMillis() < arrowGhostUntilMs
-                val arrowRole = if (arrowVisible) (activeArrowRoles[r * 8 + c] ?: 0) else 0
-                board[r][c] = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, orange, arrowRole)
+                val role = if (arrowVisible) (activeArrowRoles[k] ?: 0) else 0
+                var feat: FloatArray? = null
+                fun feature(): FloatArray =
+                    feat ?: sides.feature(bitmap, cellX, cellY, cellW, cellH, role != 0).also { feat = it }
+                val code = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, role) { sides.looksKnown(feature()) }
+                if (code == MakhosEngine.EMPTY) continue
+                board[r][c] = code
+                occ.add(k)
+                feats[k] = feature()
+                if (role >= 2) masked.add(k)
             }
+        }
+        val brackets = bracketCells.mapTo(HashSet<Int>()) { it.first * 8 + it.second }
+        val side = sides.resolve(occ, feats, brackets, masked) ?: return null
+        for (k in occ) {
+            if (side[k] != PieceSideClassifier.MINE) continue
+            val r = k / 8
+            val c = k % 8
+            board[r][c] = if (board[r][c] == MakhosEngine.O_KING) MakhosEngine.P_KING else MakhosEngine.P_MAN
         }
         return board
     }
@@ -1831,7 +1910,7 @@ class MakhosOverlayService : AccessibilityService() {
         cellW: Float,
         cellH: Float
     ): Boolean? {
-        // Primary: inner-72% color proof on bottom rows (5..7) AND inverse check on top rows (0..2)
+        // Inner-72% color proof on our bottom rows (5..7) only: top rows may hold our own pieces late game
         var botOrangeVotes = 0
         var botWhiteVotes = 0
         for (r in 5..7) {
@@ -1845,21 +1924,6 @@ class MakhosOverlayService : AccessibilityService() {
         }
         if (botOrangeVotes != botWhiteVotes) {
             return botOrangeVotes > botWhiteVotes
-        }
-        // Fallback: check top rows (0..2) — opponent's color is opposite of ours
-        var topOrangeVotes = 0
-        var topWhiteVotes = 0
-        for (r in 0..2) {
-            for (c in 0..7) {
-                if ((r + c) % 2 != 1) continue
-                when (detectCellColorVote(bmp, boardLeft + c * cellW, boardTop + r * cellH, cellW, cellH)) {
-                    1 -> topOrangeVotes++
-                    -1 -> topWhiteVotes++
-                }
-            }
-        }
-        if (topOrangeVotes != topWhiteVotes) {
-            return topWhiteVotes > topOrangeVotes
         }
         return null
     }
@@ -2235,8 +2299,8 @@ class MakhosOverlayService : AccessibilityService() {
         cellW: Float,
         cellH: Float,
         bg: FloatArray,
-        playerOrange: Boolean,
-        arrowRole: Int = 0
+        arrowRole: Int = 0,
+        known: () -> Boolean
     ): Int {
         // 1) Occupancy gate: inner 56% core on ring cells stays 100% inside our hollow overlay rings (0% overlap);
         //    normal cells use inner 72% box (ignores green/gold brackets [ ], smoke & sparks).
@@ -2278,7 +2342,7 @@ class MakhosOverlayService : AccessibilityService() {
                 // On cells currently covered by our own arrow overlay, also skip anti-aliased cyan/magenta-over-wood
                 // fringe (and dark shaft halo on intermediate shaft cells) so our overlay NEVER creates phantom pieces.
                 val nearShaft = if (arrowRole >= 2) isNearArrowShaft(x, y, cellX, cellY, cellW, cellH, arrowRole) else false
-                val isSmokeOrSpark = isOverlayArrowPixel(r, g, bl) || isArrowShaftArtifact(r, g, bl, bg, nearShaft)
+                val isSmokeOrSpark = (arrowRole != 0 && isOverlayArrowPixel(r, g, bl)) || isArrowShaftArtifact(r, g, bl, bg, nearShaft)
                 if (!isSmokeOrSpark) {
                     val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
 
@@ -2326,7 +2390,7 @@ class MakhosOverlayService : AccessibilityService() {
         } else 0.0
 
         // Reject hollow previous-move ring (flat yellow/wood interior, no piece logo)
-        if (centerLumStd < 13.5 && whitePct < 2.0f && tealPct < 2.0f) return MakhosEngine.EMPTY
+        if (centerLumStd < 13.5 && whitePct < 2.0f && tealPct < 2.0f && !known()) return MakhosEngine.EMPTY
 
         // 2) 8x8 RGB Template Matching
         val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH, arrowRole, bg)
@@ -2338,7 +2402,7 @@ class MakhosOverlayService : AccessibilityService() {
         val maxW = max(sWM, sWK)
 
         // Reject fading capture explosion smoke/burn marks so they never become phantom opponent pieces
-        if (bgDiffPct < 80f && orangePct < 5.0f && tealPct < 2.0f && maxW < 0.65f && (meanLum < 105.0 || centerLumStd < 18.0) && meanSat > 45.0) {
+        if (bgDiffPct < 80f && orangePct < 5.0f && tealPct < 2.0f && maxW < 0.65f && (meanLum < 105.0 || centerLumStd < 18.0) && meanSat > 45.0 && !known()) {
             return MakhosEngine.EMPTY
         }
 
@@ -2352,18 +2416,9 @@ class MakhosOverlayService : AccessibilityService() {
         val isOrangeKing = sOK >= 0.72f && sOK > sOM + 0.14f
         val isWhiteKing = sWK >= 0.72f && sWK > sWM + 0.14f
 
-        return if (playerOrange) {
-            when {
-                isDefaultOrange -> if (isOrangeKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
-                else -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
-            }
-        } else {
-            when {
-                isDefaultWhite -> if (isWhiteKing) MakhosEngine.P_KING else MakhosEngine.P_MAN
-                isDefaultOrange -> if (isOrangeKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
-                else -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
-            }
-        }
+        // คืนแค่ "มีหมาก + ลายเหมือนฮอสไหม" ส่วนฝั่งตัดสินใน PieceSideClassifier
+        val kingHint = if (isDefaultOrange && !isDefaultWhite) isOrangeKing else isWhiteKing
+        return if (kingHint) MakhosEngine.O_KING else MakhosEngine.O_MAN
     }
 
     private fun ensureOverlayAttached() {
