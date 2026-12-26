@@ -336,9 +336,10 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun stopSpeakingNow() {
-        if (!isSpeaking) return
+        val wasSpeaking = isSpeaking
         isSpeaking = false
         mainHandler.post {
+            if (!wasSpeaking && pendingSpeakRunnable == null && activeUtteranceId == null) return@post
             pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingSpeakRunnable = null
             pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -493,8 +494,10 @@ class MakhosOverlayService : AccessibilityService() {
         pollInFlight = true
         lastShotAtMs = System.currentTimeMillis()
 
-        // Real-time 30 FPS MediaProjection path for Betting Mode (reusable buffer, zero per-frame alloc)
-        if (isBettingMode() && ScreenCaptureService.isRunning) {
+        // MediaProjection path: always for Betting Mode (30 FPS), or fallback when Android < 11 cannot call takeScreenshot
+        val useProjection = ScreenCaptureService.isRunning && (isBettingMode() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+        if (useProjection) {
+            val fastProjection = isBettingMode()
             worker.execute {
                 try {
                     val seq = ScreenCaptureService.frameSeq
@@ -519,57 +522,71 @@ class MakhosOverlayService : AccessibilityService() {
                 } finally {
                     mainHandler.post {
                         pollInFlight = false
-                        scheduleNextPoll(8L)
+                        if (fastProjection) scheduleNextPoll(8L) else scheduleNextPoll()
                     }
                 }
             }
             return
         }
 
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    var hardware: Bitmap? = null
-                    try {
-                        hardware = Bitmap.wrapHardwareBuffer(
-                            screenshot.hardwareBuffer,
-                            screenshot.colorSpace
-                        )
-                        val bitmap = hardware?.copy(Bitmap.Config.ARGB_8888, false)
-                        try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
-                        if (bitmap == null || !autoRunning) {
-                            bitmap?.recycle()
-                            pollInFlight = false
-                            scheduleNextPoll()
-                            return
-                        }
-                        worker.execute {
-                            try {
-                                processAutoFrame(bitmap)
-                            } catch (_: Exception) {
-                            } finally {
-                                bitmap.recycle()
-                                mainHandler.post {
-                                    pollInFlight = false
-                                    scheduleNextPoll()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            pollInFlight = false
+            scheduleNextPoll()
+            return
+        }
+
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hardware: Bitmap? = null
+                        try {
+                            hardware = Bitmap.wrapHardwareBuffer(
+                                screenshot.hardwareBuffer,
+                                screenshot.colorSpace
+                            )
+                            val bitmap = hardware?.copy(Bitmap.Config.ARGB_8888, false)
+                            try { hardware?.recycle() } catch (_: Exception) { }
+                            hardware = null
+                            try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+                            if (bitmap == null || !autoRunning) {
+                                bitmap?.recycle()
+                                pollInFlight = false
+                                scheduleNextPoll()
+                                return
+                            }
+                            worker.execute {
+                                try {
+                                    processAutoFrame(bitmap)
+                                } catch (_: Exception) {
+                                } finally {
+                                    bitmap.recycle()
+                                    mainHandler.post {
+                                        pollInFlight = false
+                                        scheduleNextPoll()
+                                    }
                                 }
                             }
+                        } catch (_: Exception) {
+                            try { hardware?.recycle() } catch (_: Exception) { }
+                            try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+                            pollInFlight = false
+                            scheduleNextPoll()
                         }
-                    } catch (_: Exception) {
-                        try { screenshot.hardwareBuffer.close() } catch (_: Exception) { }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
                         pollInFlight = false
-                        scheduleNextPoll()
+                        scheduleNextPoll(1150L)
                     }
                 }
-
-                override fun onFailure(errorCode: Int) {
-                    pollInFlight = false
-                    scheduleNextPoll(1150L)
-                }
-            }
-        )
+            )
+        } catch (_: Exception) {
+            pollInFlight = false
+            scheduleNextPoll(1150L)
+        }
     }
 
     private fun processAutoFrame(bitmap: Bitmap) {
@@ -1180,13 +1197,9 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
 
-        // Instant forced single move (0.01s) when Thai Checkers leaves only 1 legal move
-        val forced = findSingleForcedMove(board)
-        val pick = if (forced != null) {
-            PickResult(forced, prevEvalCp ?: 0, hasScore = false, isForcedWin = false)
-        } else {
-            selectMoveByPlayMode(board) ?: return
-        }
+        // Forced single legal moves also route through FreedUciEngine (returns instantly with 0 UCI pipe overhead
+        // while keeping legal-move history intact for repetition & 80-ply draw tracking)
+        val pick = selectMoveByPlayMode(board) ?: return
         if (!autoRunning) return
         if (isBettingMode() && ScreenCaptureService.isRunning) {
             ScreenCaptureService.copyLatestFrameInto(probeBuf)?.let {
@@ -1196,7 +1209,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         val move = pick.move
         val justSecuredForcedWin = pick.isForcedWin && !wasForcedWin
-        if (forced == null && pick.hasScore) {
+        if (pick.hasScore) {
             prevEvalCp = pick.evalCp
             wasForcedWin = pick.isForcedWin
         }
@@ -1268,6 +1281,7 @@ class MakhosOverlayService : AccessibilityService() {
         val snap = Array(8) { board[it].copyOf() }
         val ponderMs = if (isBettingMode()) 2500L else 4000L
         val gen = boardGen.get()
+        FreedUciEngine.stopSearch()
         try {
             ponderExecutor.execute {
                 if (autoRunning && gen == boardGen.get()) {
@@ -1437,7 +1451,7 @@ class MakhosOverlayService : AccessibilityService() {
                 isForcedWin = freedRes.isForcedWin
             )
         }
-        val fallback = MakhosEngine.findBestMove(board, isPlayerTurn = true) ?: return null
+        val fallback = MakhosEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs) ?: return null
         if (gen != boardGen.get()) return null
         return PickResult(
             move = fallback,
@@ -1496,107 +1510,6 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
         return count
-    }
-
-    private fun findSingleForcedMove(board: Array<IntArray>): MakhosEngine.Move? {
-        val captures = ArrayList<MakhosEngine.Move>()
-        val dirs = arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
-
-        fun dfsJumps(
-            fromR: Int,
-            fromC: Int,
-            r: Int,
-            c: Int,
-            king: Boolean,
-            path: MutableList<Pair<Int, Int>>,
-            caps: MutableList<Pair<Int, Int>>,
-            capSet: MutableSet<Int>
-        ) {
-            if (captures.size > 1) return
-            var extended = false
-            val dEnd = if (king) 3 else 1
-            for (d in 0..dEnd) {
-                val dr = dirs[d].first
-                val dc = dirs[d].second
-                var nr = r + dr
-                var nc = c + dc
-                if (king) {
-                    while (nr in 0..7 && nc in 0..7 && (board[nr][nc] == MakhosEngine.EMPTY || (nr == fromR && nc == fromC) || capSet.contains(nr * 8 + nc))) {
-                        nr += dr
-                        nc += dc
-                    }
-                }
-                if (nr !in 0..7 || nc !in 0..7) continue
-                val piece = board[nr][nc]
-                if (piece != MakhosEngine.O_MAN && piece != MakhosEngine.O_KING) continue
-                val capKey = nr * 8 + nc
-                if (capSet.contains(capKey)) continue
-                val lr = nr + dr
-                val lc = nc + dc
-                if (lr !in 0..7 || lc !in 0..7) continue
-                val land = board[lr][lc]
-                if (land != MakhosEngine.EMPTY && !(lr == fromR && lc == fromC) && !capSet.contains(lr * 8 + lc)) continue
-
-                extended = true
-                path.add(lr to lc)
-                caps.add(nr to nc)
-                capSet.add(capKey)
-                val promoted = !king && lr == 0
-                if (promoted) {
-                    captures.add(
-                        MakhosEngine.Move(fromR, fromC, lr, lc, ArrayList(caps), 0, ArrayList(path))
-                    )
-                } else {
-                    dfsJumps(fromR, fromC, lr, lc, king, path, caps, capSet)
-                }
-                capSet.remove(capKey)
-                caps.removeAt(caps.size - 1)
-                path.removeAt(path.size - 1)
-                if (captures.size > 1) return
-            }
-            if (!extended && caps.isNotEmpty()) {
-                captures.add(
-                    MakhosEngine.Move(fromR, fromC, r, c, ArrayList(caps), 0, ArrayList(path))
-                )
-            }
-        }
-
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
-                    dfsJumps(r, c, r, c, p == MakhosEngine.P_KING, mutableListOf(r to c), mutableListOf(), HashSet())
-                    if (captures.size > 1) return null
-                }
-            }
-        }
-        if (captures.size == 1) return captures[0]
-
-        val quiets = ArrayList<MakhosEngine.Move>()
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p != MakhosEngine.P_MAN && p != MakhosEngine.P_KING) continue
-                val king = p == MakhosEngine.P_KING
-                val dEnd = if (king) 3 else 1
-                for (d in 0..dEnd) {
-                    val dr = dirs[d].first
-                    val dc = dirs[d].second
-                    var nr = r + dr
-                    var nc = c + dc
-                    while (nr in 0..7 && nc in 0..7 && board[nr][nc] == MakhosEngine.EMPTY) {
-                        quiets.add(
-                            MakhosEngine.Move(r, c, nr, nc, emptyList(), 0, listOf(r to c, nr to nc))
-                        )
-                        if (quiets.size > 1) return null
-                        if (!king) break
-                        nr += dr
-                        nc += dc
-                    }
-                }
-            }
-        }
-        return if (quiets.size == 1) quiets[0] else null
     }
 
     private fun readBoard(
