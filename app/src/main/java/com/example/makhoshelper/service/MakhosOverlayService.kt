@@ -703,6 +703,12 @@ class MakhosOverlayService : AccessibilityService() {
             if (oppTurnStreak >= 2) {
                 clearOverlayArrow()
                 lastDrawnKey = null
+                if (moveConfirmStreak > 0 && lastOppSig != null) {
+                    waitingOppBoardSig = lastOppSig
+                    waitingOppSinceMs = now
+                    botClockLockTicks = 0
+                    lastBotLockTickMs = 0L
+                }
                 moveConfirmStreak = 0
                 lastSpokenKey = null
                 lastSpokenText = null
@@ -1152,8 +1158,10 @@ class MakhosOverlayService : AccessibilityService() {
                     val to = added[0]
                     val toR = to / 8
                     val toC = to % 8
+                    val minMiss = removed.minOf { missing[it] ?: 0 }
+                    val movers = removed.filter { (missing[it] ?: 0) == minMiss }
                     var manCanReach = false
-                    for (from in removed) {
+                    for (from in movers) {
                         if (kings.contains(from)) continue
                         val rows = (toR - from / 8) * forward
                         val cols = abs(toC - from % 8)
@@ -1161,13 +1169,13 @@ class MakhosOverlayService : AccessibilityService() {
                         val jump = rows >= 2 && rows % 2 == 0 && cols <= rows && (rows + cols) % 4 == 0
                         if (quiet || jump) manCanReach = true
                     }
-                    val isKing = if (removed.size == 1) {
-                        val from = removed[0]
+                    val isKing = if (movers.size == 1) {
+                        val from = movers[0]
                         val dr = toR - from / 8
                         val dc = toC - from % 8
                         kings.contains(from) || (dr * forward < 0 && abs(dr) == abs(dc))
                     } else {
-                        !manCanReach && removed.any {
+                        !manCanReach && movers.any {
                             kings.contains(it) && abs(toR - it / 8) == abs(toC - it % 8)
                         }
                     }
