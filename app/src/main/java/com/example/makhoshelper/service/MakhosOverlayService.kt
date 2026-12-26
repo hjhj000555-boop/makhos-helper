@@ -351,7 +351,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         scheduleNextPoll(if (isBettingMode() && ScreenCaptureService.isRunning) 80L else 250L)
     }
-        private fun stopAutoMode() {
+
+    private fun stopAutoMode() {
         autoRunning = false
         boardGen.incrementAndGet()
         FreedUciEngine.stopSearch()
@@ -365,8 +366,7 @@ class MakhosOverlayService : AccessibilityService() {
         detachOverlay()
         resetAllState()
     }
-
-    private fun resetAllState() {
+        private fun resetAllState() {
         prevThumb = null
         prevBotClockThumb = null
         prevTopClockThumb = null
@@ -823,7 +823,8 @@ class MakhosOverlayService : AccessibilityService() {
 
         return halfCheckerOk(0..3) && halfCheckerOk(4..7)
     }
-        private fun handleOurTurn(
+
+    private fun handleOurTurn(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -844,7 +845,7 @@ class MakhosOverlayService : AccessibilityService() {
 
         // Reset ALL match-scoped trackers & Freed TT if a new match/rematch started
         val curPieceCount = countPieces(board)
-        if (prevPieceCount > 0 && curPieceCount > prevPieceCount + 1) {
+        if (prevPieceCount in 1..12 && curPieceCount >= 14) {
             lastKnownOrange = null
             prevEvalCp = null
             wasForcedWin = false
@@ -1104,8 +1105,8 @@ class MakhosOverlayService : AccessibilityService() {
             clearOverlayArrow()
             speak(speech)
         }
-        }
-            private fun ponderOnOpponentTurn(
+    }
+        private fun ponderOnOpponentTurn(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1211,6 +1212,7 @@ class MakhosOverlayService : AccessibilityService() {
             board[r][c] = if (oppKingCoords.contains(k)) MakhosEngine.O_KING else MakhosEngine.O_MAN
         }
     }
+
     private fun applyMyKingTracking(board: Array<IntArray>) {
         val curMy = HashSet<Int>()
         for (r in 0..7) {
@@ -1397,7 +1399,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return count
     }
-        private fun findSingleForcedMove(board: Array<IntArray>): MakhosEngine.Move? {
+
+    private fun findSingleForcedMove(board: Array<IntArray>): MakhosEngine.Move? {
         val captures = ArrayList<MakhosEngine.Move>()
         val dirs = arrayOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
 
@@ -1497,8 +1500,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return if (quiets.size == 1) quiets[0] else null
     }
-
-    private fun readBoard(
+        private fun readBoard(
         bitmap: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1557,7 +1559,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return result
     }
-        private fun findGoldBracketCells(
+
+    private fun findGoldBracketCells(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1729,7 +1732,7 @@ class MakhosOverlayService : AccessibilityService() {
                 -1 -> whiteVotes++
             }
         }
-        if (orangeVotes != whiteVotes) {
+        if (orangeVotes != whiteVotes && (lastKnownOrange == null || bracketCells.size >= 2)) {
             return orangeVotes > whiteVotes
         }
 
@@ -1768,12 +1771,47 @@ class MakhosOverlayService : AccessibilityService() {
         if (homeOrange >= 4 && homeWhite == 0) return true
         if (homeWhite >= 4 && homeOrange == 0) return false
         if (lastKnownOrange != null) return lastKnownOrange!!
+        val trayGuess = detectPlayerOrangeFromTray(bmp)
+        if (trayGuess != null) return trayGuess
         val boardGuess = detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
         if (boardGuess != null) return boardGuess
         return true
     }
 
-    private fun detectPlayerOrangeFromBoard(
+    private fun detectPlayerOrangeFromTray(bmp: Bitmap): Boolean? {
+        if (bmp.width <= bmp.height) return null
+        fun orangePct(x0f: Float, x1f: Float, y0f: Float, y1f: Float): Float {
+            val x0 = (bmp.width * x0f).toInt().coerceIn(0, bmp.width - 1)
+            val x1 = (bmp.width * x1f).toInt().coerceIn(x0 + 1, bmp.width)
+            val y0 = (bmp.height * y0f).toInt().coerceIn(0, bmp.height - 1)
+            val y1 = (bmp.height * y1f).toInt().coerceIn(y0 + 1, bmp.height)
+            var tot = 0
+            var ora = 0
+            var y = y0
+            while (y < y1) {
+                var x = x0
+                while (x < x1) {
+                    val p = bmp.getPixel(x, y)
+                    val r = Color.red(p)
+                    val g = Color.green(p)
+                    val b = Color.blue(p)
+                    if (r > 170 && g in 60..175 && b < 95 && (r - b) > 95 && (r - g) > 35) ora++
+                    tot++
+                    x += 3
+                }
+                y += 3
+            }
+            return if (tot > 0) ora * 100f / tot else 0f
+        }
+        val botTrayOra = orangePct(0.09f, 0.22f, 0.56f, 0.76f)
+        val topTrayOra = orangePct(0.09f, 0.22f, 0.18f, 0.38f)
+        // Bottom tray holds caps WE captured (Orange caps in bottom tray => opponent is Orange => WE are White)
+        if (botTrayOra >= 5.0f && topTrayOra < 2.5f) return false
+        // Top tray holds caps OPPONENT captured (Orange caps in top tray => WE are Orange)
+        if (topTrayOra >= 5.0f && botTrayOra < 2.5f) return true
+        return null
+    }
+        private fun detectPlayerOrangeFromBoard(
         bmp: Bitmap,
         boardLeft: Float,
         boardTop: Float,
@@ -1812,7 +1850,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return null
     }
-        private fun sampleRectThumb(
+
+    private fun sampleRectThumb(
         bmp: Bitmap,
         left: Float,
         top: Float,
@@ -1887,7 +1926,8 @@ class MakhosOverlayService : AccessibilityService() {
         }
         return sb.toString()
     }
-        private fun buildMySig(board: Array<IntArray>): String {
+
+    private fun buildMySig(board: Array<IntArray>): String {
         val sb = StringBuilder(32)
         for (r in 0..7) {
             for (c in 0..7) {
@@ -2150,7 +2190,7 @@ class MakhosOverlayService : AccessibilityService() {
                 // Treat bright yellow sparks & our own cyan/magenta arrow like air (keep dark pixels for black cap skins!)
                 // On cells currently covered by our own arrow overlay, also skip anti-aliased cyan/magenta-over-wood
                 // fringe (and dark shaft halo on intermediate shaft cells) so our overlay NEVER creates phantom pieces.
-                val isArrowFringe = arrowRole > 0 && (
+                val isArrowFringe = arrowRole == 2 && (
                     (bl > 95 && g > 95 && (bl - r) > 20 && (g - r) > 15) ||
                     (r > 130 && bl > 65 && (r - g) > 35)
                 )
@@ -2216,7 +2256,10 @@ class MakhosOverlayService : AccessibilityService() {
             return MakhosEngine.EMPTY
         }
 
-        val isDefaultOrange = orangePct >= 12.0f && whitePct < 10f && tealPct >= 3.0f && stdR > 42.0
+        val isDefaultOrange = whitePct < 10f && (
+            (orangePct >= 12.0f && tealPct >= 3.0f && stdR > 42.0) ||
+            (orangePct >= 30.0f && stdR > 35.0)
+        )
         // White piece detection immune to <10s red low-time warning flash via NCC template matching
         val isDefaultWhite = (whitePct >= 3.5f && (tealPct < 2.0f || orangePct < 4.0f) && centerSatAvg < 28.0) ||
             (maxW >= 0.72f && maxW > maxO + 0.03f && (tealPct < 2.0f || orangePct < 4.0f))
@@ -2235,8 +2278,9 @@ class MakhosOverlayService : AccessibilityService() {
                 else -> if (isWhiteKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
             }
         }
-        }
-            private fun ensureOverlayAttached() {
+    }
+
+    private fun ensureOverlayAttached() {
         mainHandler.post {
             if (!autoRunning || arrowOverlayView != null) return@post
             val wm = windowManager ?: return@post
