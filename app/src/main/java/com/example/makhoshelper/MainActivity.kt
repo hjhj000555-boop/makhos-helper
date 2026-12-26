@@ -73,13 +73,13 @@ class MainActivity : AppCompatActivity() {
                 .apply()
             Toast.makeText(
                 this,
-                "เปิดโหมดเดิมพันเรียลไทม์แล้ว เข้าเกมได้เลยครับ",
+                "เปิดโหมดมหากษัตริย์เรียลไทม์แล้ว เข้าเกมได้เลยครับ",
                 Toast.LENGTH_SHORT
             ).show()
         } else {
             Toast.makeText(
                 this,
-                "ยังไม่ได้อนุญาตจับภาพหน้าจอ (โหมดเดิมพันต้องกด เริ่มเลย)",
+                "ยังไม่ได้อนุญาตจับภาพหน้าจอ (โหมดมหากษัตริย์ต้องกด เริ่มเลย)",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -246,7 +246,7 @@ class MainActivity : AppCompatActivity() {
             iconBgHex = "#292214",
             iconColorHex = "#E5B84B",
             title = "หมากฮอสไทย (GameIndy)",
-            subtitle = "Freed V2 AI • 3 สไตล์ + โหมดเดิมพันเส้นบอกเรียลไทม์",
+            subtitle = "Freed V2 AI • 3 สไตล์ + โหมดมหากษัตริย์เส้นบอกเรียลไทม์",
             badgeText = "พร้อมใช้งาน",
             isReady = true
         ) {
@@ -515,7 +515,7 @@ class MainActivity : AppCompatActivity() {
         addSpeedOption(
             container,
             SPEED_BETTING,
-            "🎯 โหมดเดิมพัน (เรียลไทม์ • เส้นบอก • ไร้เสียง)",
+            "🎯 โหมดมหากษัตริย์ (เรียลไทม์ • เส้นบอก • ไร้เสียง)",
             "จับภาพ 10 FPS • วาดลูกศรนำทางทันทีไม่มีเสียง • กดผ่านเส้นได้ • Freed V2 เต็มพลัง 0.1–0.3 วิ"
         )
         addSpeedOption(
@@ -798,7 +798,7 @@ class MainActivity : AppCompatActivity() {
             activeHintText.setTextColor(Color.parseColor("#34D399"))
         } else {
             toggleAssistantBtn.text = if (selectedSpeed == SPEED_BETTING) {
-                "▶ เปิดโหมดเดิมพัน (กด เริ่มเลย)"
+                "▶ เปิดโหมดมหากษัตริย์ (กด เริ่มเลย)"
             } else {
                 "▶ เปิดตัวช่วยหมากฮอส"
             }
@@ -821,7 +821,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun speedShortName(speed: String): String = when (speed) {
-        SPEED_BETTING -> "เดิมพัน (เส้นบอกเรียลไทม์)"
+        SPEED_BETTING -> "มหากษัตริย์ (เส้นบอกเรียลไทม์)"
         SPEED_MAX -> "คิดเต็มพลัง 3–4 วิ"
         else -> "บลิตซ์ 0.8–1.8 วิ"
     }
