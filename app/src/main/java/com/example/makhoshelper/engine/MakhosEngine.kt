@@ -26,7 +26,7 @@ object MakhosEngine {
     private const val MAXPLY = 128
     private const val MAXM = 128
     private const val NOMOVE = 255
-    private const val TTN = 1 shl 22 // 4M entries, about 52 MB
+    private const val TTN = 1 shl 20 // 1M entries, about 13 MB (fallback engine only)
     private const val EXACT = 1
     private const val LOWER = 2
     private const val UPPER = 3
