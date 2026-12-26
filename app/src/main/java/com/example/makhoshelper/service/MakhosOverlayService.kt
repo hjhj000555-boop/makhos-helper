@@ -508,7 +508,9 @@ class MakhosOverlayService : AccessibilityService() {
         lastShotAtMs = System.currentTimeMillis()
 
         // MediaProjection path: always for Betting Mode (30 FPS), or fallback when Android < 11 cannot call takeScreenshot
-        val useProjection = ScreenCaptureService.isRunning && (isBettingMode() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+        val canShot = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            (serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+        val useProjection = ScreenCaptureService.isRunning && (isBettingMode() || !canShot)
         if (useProjection) {
             val fastProjection = isBettingMode()
             worker.execute {
@@ -727,7 +729,7 @@ class MakhosOverlayService : AccessibilityService() {
         // Instant board-change turn trigger for Betting Mode (works in ~0.15s even with ZERO green brackets!)
         val refOppSig = waitingOppBoardSig ?: lastOppSig
         if (isBettingMode() && sides.ready && refOppSig != null && (!botClockActive || waitingOppBoardSig != null)) {
-            val probeBoard = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg)
+            val probeBoard = readBoard(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, readOnly = true)
             if (probeBoard != null && isValidBoardState(probeBoard)) {
                 val probeOppSig = buildOppSig(probeBoard)
                 if (probeOppSig != refOppSig) {
@@ -1316,6 +1318,7 @@ class MakhosOverlayService : AccessibilityService() {
         if (sides.consumeChanged()) swapKingTracking()
         applyOpponentKingTracking(board)
         applyMyKingTracking(board)
+        sides.learnKings(myKingCoords, oppKingCoords)
         val key = buildBoardKey(orange, board)
         if (key == lastPonderKey) return
         lastPonderKey = key
@@ -1333,13 +1336,14 @@ class MakhosOverlayService : AccessibilityService() {
             }
         } catch (_: Exception) { }
     }
-        private fun updateKings(
+    private fun updateKings(
         cur: Set<Int>,
         prev: Set<Int>?,
         kings: MutableSet<Int>,
         missing: HashMap<Int, Long>,
         forward: Int,
-        promoRow: Int
+        promoRow: Int,
+        enemyCaptured: Boolean
     ): Set<Int> {
         val now = SystemClock.uptimeMillis()
         val missWindow = if (isBettingMode() && ScreenCaptureService.isRunning) 1500L else 5000L
@@ -1369,7 +1373,9 @@ class MakhosOverlayService : AccessibilityService() {
                         val from = movers[0]
                         val dr = toR - from / 8
                         val dc = toC - from % 8
-                        kings.contains(from) || (dr * forward < 0 && abs(dr) == abs(dc))
+                        val movedBackward = dr * forward < 0 && abs(dr) == abs(dc)
+                        val longQuietSlide = !enemyCaptured && abs(dr) >= 2 && abs(dr) == abs(dc)
+                        kings.contains(from) || movedBackward || longQuietSlide
                     } else {
                         !manCanReach && movers.any {
                             kings.contains(it) && abs(toR - it / 8) == abs(toC - it % 8)
@@ -1412,14 +1418,17 @@ class MakhosOverlayService : AccessibilityService() {
     private fun applyOpponentKingTracking(board: Array<IntArray>) {
         val cur = HashSet<Int>()
         val voted = HashSet<Int>()
+        val totalNow = countPieces(board)
+        var myNow = 0
         for (r in 0..7) {
             for (c in 0..7) {
                 if ((r + c) % 2 != 1) continue
                 val p = board[r][c]
+                if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) myNow++
                 if (p == MakhosEngine.O_MAN || p == MakhosEngine.O_KING) {
                     val key = r * 8 + c
                     cur.add(key)
-                    if (!seenStartOfGame && p == MakhosEngine.O_KING) {
+                    if (p == MakhosEngine.O_KING && (!seenStartOfGame || (totalNow < 14 && r > 1))) {
                         voted.add(key)
                         if (key !in oppKingVotes) oppKingVotes[key] = SystemClock.uptimeMillis()
                     }
@@ -1427,9 +1436,14 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
         oppKingVotes.keys.retainAll(voted)
-        prevOppCoords = updateKings(cur, prevOppCoords, oppKingCoords, oppKingMissingStreak, 1, 7)
+        val myCaptured = prevMyCoords != null && myNow < prevMyCoords!!.size
+        prevOppCoords = updateKings(cur, prevOppCoords, oppKingCoords, oppKingMissingStreak, 1, 7, myCaptured)
         val nowVote = SystemClock.uptimeMillis()
-        val voteWindow = if (isBettingMode() && ScreenCaptureService.isRunning) 800L else 7000L
+        val voteWindow = when {
+            isBettingMode() && ScreenCaptureService.isRunning -> if (seenStartOfGame) 1200L else 800L
+            seenStartOfGame -> 3500L
+            else -> 7000L
+        }
         for (k in voted) {
             if (oppKingVotes[k]?.let { nowVote - it >= voteWindow } == true) oppKingCoords.add(k)
         }
@@ -1441,14 +1455,17 @@ class MakhosOverlayService : AccessibilityService() {
     private fun applyMyKingTracking(board: Array<IntArray>) {
         val cur = HashSet<Int>()
         val voted = HashSet<Int>()
+        val totalNow = countPieces(board)
+        var oppNow = 0
         for (r in 0..7) {
             for (c in 0..7) {
                 if ((r + c) % 2 != 1) continue
                 val p = board[r][c]
+                if (p == MakhosEngine.O_MAN || p == MakhosEngine.O_KING) oppNow++
                 if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
                     val key = r * 8 + c
                     cur.add(key)
-                    if (!seenStartOfGame && p == MakhosEngine.P_KING) {
+                    if (p == MakhosEngine.P_KING && (!seenStartOfGame || (totalNow < 14 && r < 6))) {
                         voted.add(key)
                         if (key !in myKingVotes) myKingVotes[key] = SystemClock.uptimeMillis()
                     }
@@ -1456,9 +1473,14 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
         myKingVotes.keys.retainAll(voted)
-        prevMyCoords = updateKings(cur, prevMyCoords, myKingCoords, myKingMissingStreak, -1, 0)
+        val oppCaptured = prevOppCoords != null && oppNow < prevOppCoords!!.size
+        prevMyCoords = updateKings(cur, prevMyCoords, myKingCoords, myKingMissingStreak, -1, 0, oppCaptured)
         val nowVote = SystemClock.uptimeMillis()
-        val voteWindow = if (isBettingMode() && ScreenCaptureService.isRunning) 800L else 7000L
+        val voteWindow = when {
+            isBettingMode() && ScreenCaptureService.isRunning -> if (seenStartOfGame) 1200L else 800L
+            seenStartOfGame -> 3500L
+            else -> 7000L
+        }
         for (k in voted) {
             if (myKingVotes[k]?.let { nowVote - it >= voteWindow } == true) myKingCoords.add(k)
         }
@@ -1483,9 +1505,9 @@ class MakhosOverlayService : AccessibilityService() {
         // 6–7 piece endgames exceed TB5 and are tactically critical, so they receive >= midgame budget.
         val timeMs = when (currentThinkSpeed) {
             MainActivity.SPEED_BETTING -> when {
-                pieceCount <= 5 -> 80L    // TB5 Clockless solves in <5ms
-                pieceCount <= 7 -> 360L   // 6–7 pieces (beyond TB5): deeper search + warm TT
-                else -> 320L              // Opening Book <1ms; Midgame with background ponder
+                pieceCount <= 5 -> 120L   // TB5 Clockless solves in <10ms; safe margin on fallback
+                pieceCount <= 7 -> 650L   // 6–7 pieces (beyond TB5): deep endgame search to catch traps
+                else -> 500L              // Opening Book <1ms; sharper midgame search with warm TT
             }
             MainActivity.SPEED_MAX -> when {
                 pieceCount <= 5 -> 550L   // TB5 solves instantly
@@ -1579,7 +1601,8 @@ class MakhosOverlayService : AccessibilityService() {
         cellH: Float,
         topBg: FloatArray,
         botBg: FloatArray,
-        bracketCells: List<Pair<Int, Int>> = emptyList()
+        bracketCells: List<Pair<Int, Int>> = emptyList(),
+        readOnly: Boolean = false
     ): Array<IntArray>? {
         val board = Array(8) { IntArray(8) { MakhosEngine.EMPTY } }
         val occ = ArrayList<Int>(16)
@@ -1606,7 +1629,7 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
         val brackets = bracketCells.mapTo(HashSet<Int>()) { it.first * 8 + it.second }
-        val side = sides.resolve(occ, feats, brackets, masked) ?: return null
+        val side = sides.resolve(occ, feats, brackets, masked, readOnly = readOnly) ?: return null
         for (k in occ) {
             if (side[k] != PieceSideClassifier.MINE) continue
             val r = k / 8

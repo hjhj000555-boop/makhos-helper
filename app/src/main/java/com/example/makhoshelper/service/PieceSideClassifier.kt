@@ -140,25 +140,28 @@ class PieceSideClassifier(
         occ: List<Int>,
         feats: Array<FloatArray?>,
         brackets: Set<Int>,
-        masked: Set<Int>
+        masked: Set<Int>,
+        readOnly: Boolean = false
     ): IntArray? {
-        val now = clock()
-        var mask = 0L
-        for (k in occ) mask = mask or (1L shl k)
-        if (mask != pendMask) {
-            pendMask = mask
-            pendSince = now
-        }
-        val clean = occ.filter { it !in masked && feats[it] != null }
+        if (!readOnly) {
+            val now = clock()
+            var mask = 0L
+            for (k in occ) mask = mask or (1L shl k)
+            if (mask != pendMask) {
+                pendMask = mask
+                pendSince = now
+            }
+            val clean = occ.filter { it !in masked && feats[it] != null }
 
-        // เรียนรู้เฉพาะเมื่อตำแหน่งนิ่ง กันเฟรมกลางแอนิเมชัน
-        if (now - pendSince >= STABLE_MS) {
-            if (!enrollFromHomeRows(clean, feats)) {
-                if (!ready) {
-                    enrollByClustering(clean, feats, brackets)
-                } else {
-                    checkMismatch(clean, feats, now)
-                    checkBracketVeto(clean, feats, brackets, now)
+            // เรียนรู้เฉพาะเมื่อตำแหน่งนิ่ง กันเฟรมกลางแอนิเมชัน
+            if (now - pendSince >= STABLE_MS) {
+                if (!enrollFromHomeRows(clean, feats)) {
+                    if (!ready) {
+                        enrollByClustering(clean, feats, brackets)
+                    } else {
+                        checkMismatch(clean, feats, now)
+                        checkBracketVeto(clean, feats, brackets, now)
+                    }
                 }
             }
         }
@@ -166,8 +169,10 @@ class PieceSideClassifier(
 
         val side = IntArray(64)
         for (k in occ) side[k] = sideOf(feats[k] ?: return null)
-        lastFeats = feats
-        lastSide = side
+        if (!readOnly) {
+            lastFeats = feats
+            lastSide = side
+        }
         return side
     }
 
