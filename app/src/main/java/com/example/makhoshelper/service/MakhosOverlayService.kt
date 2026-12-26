@@ -104,6 +104,8 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastBotLockTickMs = 0L
     // Non-zero once our pieces left the suggested position while our turn ring is still lit
     private var ourMoveSeenAtMs = 0L
+    // First frame where a side showed MORE pieces than at the last suggestion (0 = none)
+    private var countRoseSinceMs = 0L
     private val myKingMissingStreak = HashMap<Int, Long>()
     private val oppKingMissingStreak = HashMap<Int, Long>()
 
@@ -1027,6 +1029,15 @@ class MakhosOverlayService : AccessibilityService() {
                     return
                 }
             }
+        }
+
+        // Piece counts never rise mid-game, so a higher count is a misread (arrow shadow, smoke, sparks):
+        // keep the current arrow. Accept it after 1.5s in case the earlier frame had missed a real piece.
+        if (lastSpokenKey != null && (myCount > lastMyCount || oppCount > lastOppCount)) {
+            if (countRoseSinceMs == 0L) countRoseSinceMs = now
+            if (now - countRoseSinceMs < 1500L) return
+        } else {
+            countRoseSinceMs = 0L
         }
 
         // 1) INSTANT CUT-OFF when WE moved (quiet move OR our capture — checked BEFORE opponent-change reset
@@ -2083,14 +2094,55 @@ class MakhosOverlayService : AccessibilityService() {
         0x985A3B, 0x844F34, 0x5F3B27, 0x533A2A, 0x624C3D, 0x684E3E, 0x6E4A34, 0x885237
     )
 
+    private fun isNearArrowShaft(
+        x: Int,
+        y: Int,
+        cellX: Float,
+        cellY: Float,
+        cellW: Float,
+        cellH: Float,
+        arrowRole: Int
+    ): Boolean {
+        if (arrowRole < 2) return false
+        val u = (x - cellX) / max(1f, cellW)
+        val v = (y - cellY) / max(1f, cellH)
+        val band = 0.24f
+        return when (arrowRole) {
+            2 -> abs(u - v) <= band
+            3 -> abs(u + v - 1f) <= band
+            else -> abs(u - v) <= band || abs(u + v - 1f) <= band
+        }
+    }
+
+    private fun isArrowShaftArtifact(
+        r: Int,
+        g: Int,
+        bl: Int,
+        bg: FloatArray?,
+        nearShaft: Boolean
+    ): Boolean {
+        if (!nearShaft) return false
+        val isFringe = (bl > 95 && g > 95 && (bl - r) > 20 && (g - r) > 15) ||
+            (r > 130 && bl > 65 && (r - g) > 35)
+        if (isFringe) return true
+        if (bg == null) return false
+        val bgSum = bg[0] + bg[1] + bg[2]
+        if (bgSum <= 60f) return false
+        val ratio = (r + g + bl).toFloat() / bgSum
+        return ratio in 0.22f..0.82f &&
+            abs(r - bg[0] * ratio) + abs(g - bg[1] * ratio) + abs(bl - bg[2] * ratio) < 38f
+    }
+
     private fun samplePatch8x8(
         bmp: Bitmap,
         cellX: Float,
         cellY: Float,
         cellW: Float,
         cellH: Float,
-        skipOverlay: Boolean = false
+        arrowRole: Int = 0,
+        bg: FloatArray? = null
     ): FloatArray {
+        val skipOverlay = arrowRole != 0
         val margin = 0.08f
         val x0 = cellX + cellW * margin
         val y0 = cellY + cellH * margin
@@ -2122,7 +2174,9 @@ class MakhosOverlayService : AccessibilityService() {
                         val r = Color.red(p)
                         val g = Color.green(p)
                         val b = Color.blue(p)
-                        if (!skipOverlay || !isOverlayArrowPixel(r, g, b)) {
+                        val nearShaft = if (arrowRole >= 2) isNearArrowShaft(xx, yy, cellX, cellY, cellW, cellH, arrowRole) else false
+                        val skipPx = skipOverlay && (isOverlayArrowPixel(r, g, b) || isArrowShaftArtifact(r, g, b, bg, nearShaft))
+                        if (!skipPx) {
                             sr += r
                             sg += g
                             sb += b
@@ -2296,11 +2350,8 @@ class MakhosOverlayService : AccessibilityService() {
                 // Treat bright yellow sparks & our own cyan/magenta arrow like air (keep dark pixels for black cap skins!)
                 // On cells currently covered by our own arrow overlay, also skip anti-aliased cyan/magenta-over-wood
                 // fringe (and dark shaft halo on intermediate shaft cells) so our overlay NEVER creates phantom pieces.
-                val isArrowFringe = arrowRole == 2 && (
-                    (bl > 95 && g > 95 && (bl - r) > 20 && (g - r) > 15) ||
-                    (r > 130 && bl > 65 && (r - g) > 35)
-                )
-                val isSmokeOrSpark = isOverlayArrowPixel(r, g, bl) || isArrowFringe
+                val nearShaft = if (arrowRole >= 2) isNearArrowShaft(x, y, cellX, cellY, cellW, cellH, arrowRole) else false
+                val isSmokeOrSpark = isOverlayArrowPixel(r, g, bl) || isArrowShaftArtifact(r, g, bl, bg, nearShaft)
                 if (!isSmokeOrSpark) {
                     val sat = if (mx == 0) 0f else (mx - mn) * 100f / mx
 
@@ -2331,7 +2382,8 @@ class MakhosOverlayService : AccessibilityService() {
 
         if (total == 0) return MakhosEngine.EMPTY
         val bgDiffPct = bgDiff * 100f / total
-        if (bgDiffPct < 45f) return MakhosEngine.EMPTY
+        val minBgDiff = if (arrowRole >= 2) 52f else 45f
+        if (bgDiffPct < minBgDiff) return MakhosEngine.EMPTY
 
         val whitePct = whiteCnt * 100f / total
         val tealPct = tealCnt * 100f / total
@@ -2350,7 +2402,7 @@ class MakhosOverlayService : AccessibilityService() {
         if (centerLumStd < 13.5 && whitePct < 2.0f && tealPct < 2.0f) return MakhosEngine.EMPTY
 
         // 2) 8x8 RGB Template Matching
-        val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH, arrowRole != 0)
+        val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH, arrowRole, bg)
         val sOM = nccRgb(patch, T_OM)
         val sOK = nccRgb(patch, T_OK)
         val sWM = nccRgb(patch, T_WM)
@@ -2457,11 +2509,14 @@ class MakhosOverlayService : AccessibilityService() {
                 c1 < c0 -> -1
                 else -> 0
             }
+            val shaftRole = if (dr * dc > 0) 2 else 3
             var cr = r0 + dr
             var cc = c0 + dc
             while (cr != r1 || cc != c1) {
                 if (cr in 0..7 && cc in 0..7) {
-                    roles[cr * 8 + cc] = 2
+                    val key = cr * 8 + cc
+                    val prev = roles[key] ?: 0
+                    roles[key] = if ((prev == 2 && shaftRole == 3) || (prev == 3 && shaftRole == 2) || prev == 4) 4 else shaftRole
                 }
                 cr += dr
                 cc += dc
