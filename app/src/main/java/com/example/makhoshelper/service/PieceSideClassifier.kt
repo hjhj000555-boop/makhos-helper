@@ -62,6 +62,8 @@ class PieceSideClassifier(
 
     private var lastFeats: Array<FloatArray?>? = null
     private var lastSide: IntArray? = null
+    private var lastMasked: Set<Int> = emptySet()
+    private var lastStable: Boolean = false
 
     val ready: Boolean get() = mine != null && opp != null
 
@@ -72,6 +74,8 @@ class PieceSideClassifier(
         pendMask = -1L
         lastFeats = null
         lastSide = null
+        lastMasked = emptySet()
+        lastStable = false
     }
 
     /** ออกจากกระดานไปแล้วกลับมา: เก็บ prototype ไว้ แต่ยอมให้กรอบเขียวแย้งได้ */
@@ -124,7 +128,11 @@ class PieceSideClassifier(
             val off = zone * BINS
             var sum = 0f
             for (i in 0 until BINS) sum += hist[off + i]
-            if (sum <= 0f) continue
+            val minPx = if (zone == 0) 12f else 30f
+            if (sum < minPx) {
+                for (i in 0 until BINS) hist[off + i] = 0f
+                continue
+            }
             for (i in 0 until BINS) hist[off + i] = sqrt(hist[off + i] / sum * 0.5f)
         }
         return hist
@@ -172,16 +180,20 @@ class PieceSideClassifier(
         if (!readOnly) {
             lastFeats = feats
             lastSide = side
+            lastMasked = masked
+            lastStable = (clock() - pendSince >= STABLE_MS)
         }
         return side
     }
 
-    /** จำหน้าตาฮอสจากตำแหน่งที่ตัวติดตามฮอสยืนยันแล้ว */
+    /** จำหน้าตาฮอสจากตำแหน่งที่ตัวติดตามฮอสยืนยันแล้ว (เฉพาะเฟรมที่นิ่งและไม่โดนลูกศรทับ) */
     fun learnKings(myKings: Set<Int>, oppKings: Set<Int>) {
+        if (!lastStable) return
         val feats = lastFeats ?: return
         val side = lastSide ?: return
-        for (k in myKings) if (side[k] == MINE) feats[k]?.let { mineKing = it }
-        for (k in oppKings) if (side[k] == OPP) feats[k]?.let { oppKing = it }
+        val masked = lastMasked
+        for (k in myKings) if (k !in masked && side[k] == MINE) feats[k]?.let { mineKing = it }
+        for (k in oppKings) if (k !in masked && side[k] == OPP) feats[k]?.let { oppKing = it }
     }
 
     private fun sideOf(f: FloatArray): Int =
@@ -195,8 +207,30 @@ class PieceSideClassifier(
     }
 
     private fun dist(a: FloatArray, b: FloatArray): Float {
-        var dot = 0f
-        for (i in 0 until DIM) dot += a[i] * b[i]
+        var dot0 = 0f
+        var a0 = 0f
+        var b0 = 0f
+        for (i in 0 until BINS) {
+            dot0 += a[i] * b[i]
+            a0 += a[i] * a[i]
+            b0 += b[i] * b[i]
+        }
+        var dot1 = 0f
+        var a1 = 0f
+        var b1 = 0f
+        for (i in BINS until DIM) {
+            dot1 += a[i] * b[i]
+            a1 += a[i] * a[i]
+            b1 += b[i] * b[i]
+        }
+        val has0 = a0 > 1e-6f && b0 > 1e-6f
+        val has1 = a1 > 1e-6f && b1 > 1e-6f
+        val dot = when {
+            has0 && has1 -> dot0 + dot1
+            has0 -> dot0 * 2f
+            has1 -> dot1 * 2f
+            else -> return 1f
+        }
         return sqrt(max(0f, 1f - dot))
     }
 

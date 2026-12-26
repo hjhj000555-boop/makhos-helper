@@ -63,7 +63,7 @@ object BoardNumberReader {
             val u = 0.50f + 0.50f * (i + 0.5f) / cols
             var bright = 0
             for (j in 0 until 24) {
-                if (lum(u, 0.05f + 0.28f * (j + 0.5f) / 24) - bg > 40f) bright++
+                if (kotlin.math.abs(lum(u, 0.05f + 0.28f * (j + 0.5f) / 24) - bg) > 35f) bright++
             }
             // คอลัมน์ที่สว่างเกือบทั้งแถบคือขอบช่องข้างๆ ไม่ใช่ตัวเลข
             if (bright in 2..21) {

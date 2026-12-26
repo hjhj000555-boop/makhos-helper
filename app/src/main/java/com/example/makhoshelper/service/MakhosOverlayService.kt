@@ -91,7 +91,6 @@ class MakhosOverlayService : AccessibilityService() {
     private var lastBotClockTickAtMs = 0L
     private var lastTopClockTickAtMs = 0L
     private var oppMovedTriggerAtMs = 0L
-    private var oppMoveTriggerStreak = 0
 
     private var windowManager: WindowManager? = null
     private var arrowOverlayView: MoveArrowOverlayView? = null
@@ -149,7 +148,6 @@ class MakhosOverlayService : AccessibilityService() {
     private lateinit var prefs: SharedPreferences
     @Volatile private var currentPlayMode: String = MainActivity.MODE_FAST_WIN
     @Volatile private var currentThinkSpeed: String = MainActivity.SPEED_BLITZ
-    private var prevEvalCp: Int? = null
     private var wasForcedWin = false
     private var prevPieceCount: Int = 0
     private var seenStartOfGame = false
@@ -365,7 +363,7 @@ class MakhosOverlayService : AccessibilityService() {
             return
         }
         if (!ScreenCaptureService.isRunning &&
-            (serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0
+            ((serviceInfo?.capabilities ?: 0) and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0
         ) {
             showToast("เปิด canTakeScreenshot ใน config ก่อน")
             return
@@ -423,7 +421,6 @@ class MakhosOverlayService : AccessibilityService() {
         waitingOppBoardSig = null
         waitingOppSinceMs = 0L
         lastOppSig = null
-        prevEvalCp = null
         wasForcedWin = false
         prevPieceCount = 0
         seenStartOfGame = false
@@ -447,7 +444,6 @@ class MakhosOverlayService : AccessibilityService() {
         lastBotClockTickAtMs = 0L
         lastTopClockTickAtMs = 0L
         oppMovedTriggerAtMs = 0L
-        oppMoveTriggerStreak = 0
         lastShownMove = null
         lastShownHighlight = false
         lastDrawnKey = null
@@ -468,6 +464,10 @@ class MakhosOverlayService : AccessibilityService() {
         lastProcessAtMs = 0L
         myKingMissingStreak.clear()
         oppKingMissingStreak.clear()
+        frameBuf?.let { if (!it.isRecycled) it.recycle() }
+        frameBuf = null
+        probeBuf?.let { if (!it.isRecycled) it.recycle() }
+        probeBuf = null
         clearOverlayArrow()
     }
 
@@ -509,7 +509,7 @@ class MakhosOverlayService : AccessibilityService() {
 
         // MediaProjection path: always for Betting Mode (30 FPS), or fallback when Android < 11 cannot call takeScreenshot
         val canShot = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            (serviceInfo.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+            ((serviceInfo?.capabilities ?: 0) and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
         val useProjection = ScreenCaptureService.isRunning && (isBettingMode() || !canShot)
         if (useProjection) {
             val fastProjection = isBettingMode()
@@ -544,7 +544,7 @@ class MakhosOverlayService : AccessibilityService() {
             return
         }
 
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        if (!canShot) {
             pollInFlight = false
             scheduleNextPoll()
             return
@@ -634,13 +634,12 @@ class MakhosOverlayService : AccessibilityService() {
             lastBotClockTickAtMs = 0L
             lastTopClockTickAtMs = 0L
             oppMovedTriggerAtMs = 0L
-            oppMoveTriggerStreak = 0
             oppTrigHold.reset()
+            ponderHold.reset()
             ourMoveSeenAtMs = 0L
             invalidSinceMs = 0L
             boardHold.reset()
             oppTurnHold.reset()
-            oppTrigHold.reset()
             stopSpeakingNow()
             clearOverlayArrow()
             if (leftBoardAtMs == 0L) {
@@ -693,10 +692,13 @@ class MakhosOverlayService : AccessibilityService() {
             } else {
                 sampleRectThumb(bitmap, w * 0.30f, h * 0.020f, w * 0.20f, h * 0.032f)
             }
-            botClockTicked = prevBotClockThumb != null && isClockChanged(prevBotClockThumb!!, curBotClock)
-            val topNormalTicked = prevTopClockThumb != null && isClockChanged(prevTopClockThumb!!, curTopClock)
-            val topFlippedTicked = curTopClockFlipped != null && prevTopClockFlippedThumb != null &&
-                isClockChanged(prevTopClockFlippedThumb!!, curTopClockFlipped)
+            val prevBot = prevBotClockThumb
+            val prevTop = prevTopClockThumb
+            val prevTopFlip = prevTopClockFlippedThumb
+            botClockTicked = prevBot != null && isClockChanged(prevBot, curBotClock)
+            val topNormalTicked = prevTop != null && isClockChanged(prevTop, curTopClock)
+            val topFlippedTicked = curTopClockFlipped != null && prevTopFlip != null &&
+                isClockChanged(prevTopFlip, curTopClockFlipped)
             topClockTicked = topNormalTicked || topFlippedTicked
             prevBotClockThumb = curBotClock
             prevTopClockThumb = curTopClock
@@ -794,6 +796,7 @@ class MakhosOverlayService : AccessibilityService() {
         if (isOurTurn) {
             oppTurnStreak = 0
             oppTurnHold.reset()
+            ponderHold.reset()
             handleOurTurn(bitmap, boardLeft, boardTop, cellW, cellH, topBg, botBg, bracketCells, goldCells, now, landscape, ourRingLit)
         } else {
             stopSpeakingNow()
@@ -983,7 +986,7 @@ class MakhosOverlayService : AccessibilityService() {
             (isStartPosition(board) && (myKingCoords.isNotEmpty() || oppKingCoords.isNotEmpty()))
         ) {
             lastKnownOrange = null
-            prevEvalCp = null
+            lastLabelReadAtMs = 0L
             wasForcedWin = false
             oppKingCoords.clear()
             oppKingVotes.clear()
@@ -1006,8 +1009,21 @@ class MakhosOverlayService : AccessibilityService() {
             lastBotClockTickAtMs = 0L
             cachedBotClockTicked = false
             prevBotClockThumb = null
+            lastTopClockTickAtMs = 0L
+            cachedTopClockTicked = false
+            prevTopClockThumb = null
+            prevTopClockFlippedThumb = null
+            topClockTickStreak = 0
             activeArrowRoles = emptyMap()
             lastSpokenOppCoords = null
+            lastDrawnKey = null
+            lastShownMove = null
+            lastShownHighlight = false
+            moveConfirmPending = false
+            moveConfirmHold.reset()
+            ponderHold.reset()
+            oppMovedTriggerAtMs = 0L
+            oppTrigHold.reset()
             boardHold.reset()
             botClockLockTicks = 0
             lastBotLockTickMs = 0L
@@ -1029,7 +1045,7 @@ class MakhosOverlayService : AccessibilityService() {
         // (skin-independent) after the rematch reset; never lock a colour-based guess.
         if (lastKnownOrange == null || now - lastLabelReadAtMs >= 1000L) {
             lastLabelReadAtMs = now
-            val arrowOn = lastDrawnKey != null
+            val arrowOn = lastDrawnKey != null || SystemClock.uptimeMillis() < arrowGhostUntilMs
             BoardNumberReader.detectOrange(bitmap, boardLeft, boardTop, cellW, cellH) { r, c ->
                 board[r][c] == MakhosEngine.EMPTY && !(arrowOn && activeArrowRoles.containsKey(r * 8 + c))
             }?.let { lastKnownOrange = it }
@@ -1039,9 +1055,11 @@ class MakhosOverlayService : AccessibilityService() {
 
         if (sides.consumeChanged()) swapKingTracking()
 
-        // Skin-independent King trackers for BOTH sides (100% accurate on all custom cap skins!)
-        applyOpponentKingTracking(board)
-        applyMyKingTracking(board)
+        // Skin-independent King trackers for BOTH sides (snapshot pre-update counts first so capture check is exact)
+        val prevMyBefore = prevMyCoords?.size
+        val prevOppBefore = prevOppCoords?.size
+        applyOpponentKingTracking(board, prevMyBefore)
+        applyMyKingTracking(board, prevOppBefore)
         sides.learnKings(myKingCoords, oppKingCoords)
 
         val oppSig = buildOppSig(board)
@@ -1134,7 +1152,6 @@ class MakhosOverlayService : AccessibilityService() {
             botClockLockTicks = 0
             lastBotLockTickMs = 0L
             oppMovedTriggerAtMs = 0L
-            oppMoveTriggerStreak = 0
             lastBotClockTickAtMs = 0L
             cachedBotClockTicked = false
             prevBotClockThumb = null
@@ -1228,10 +1245,10 @@ class MakhosOverlayService : AccessibilityService() {
                 }
                 return
             }
-            if (lastSpokenText != null) {
+            lastSpokenText?.let { text ->
                 if (now - lastSpokenAtMs >= 5000L) {
                     lastSpokenAtMs = now
-                    speak(lastSpokenText!!)
+                    speak(text)
                 }
                 return
             }
@@ -1250,7 +1267,6 @@ class MakhosOverlayService : AccessibilityService() {
         val move = pick.move
         val justSecuredForcedWin = pick.isForcedWin && !wasForcedWin
         if (pick.hasScore) {
-            prevEvalCp = pick.evalCp
             wasForcedWin = pick.isForcedWin
         }
 
@@ -1316,16 +1332,18 @@ class MakhosOverlayService : AccessibilityService() {
             !ponderHold.ready(buildMySig(board) + buildOppSig(board), 120L)
         ) return
         if (sides.consumeChanged()) swapKingTracking()
-        applyOpponentKingTracking(board)
-        applyMyKingTracking(board)
+        val prevMyBefore = prevMyCoords?.size
+        val prevOppBefore = prevOppCoords?.size
+        applyOpponentKingTracking(board, prevMyBefore)
+        applyMyKingTracking(board, prevOppBefore)
         sides.learnKings(myKingCoords, oppKingCoords)
         val key = buildBoardKey(orange, board)
         if (key == lastPonderKey) return
         lastPonderKey = key
         // Runs off the capture thread in ALL modes (including SPEED_BETTING) so 30 FPS stays instant,
-        // records our played move into legal-move history, and pre-warms Freed's 64 MB Hash table.
+        // records our played move into legal-move history, and pre-warms Freed's Hash table (256 MB on 8 GB RAM).
         val snap = Array(8) { board[it].copyOf() }
-        val ponderMs = if (isBettingMode()) 2500L else 4000L
+        val ponderMs = if (isBettingMode()) 4000L else 6000L
         val gen = boardGen.get()
         FreedUciEngine.stopSearch()
         try {
@@ -1373,12 +1391,15 @@ class MakhosOverlayService : AccessibilityService() {
                         val from = movers[0]
                         val dr = toR - from / 8
                         val dc = toC - from % 8
-                        val movedBackward = dr * forward < 0 && abs(dr) == abs(dc)
-                        val longQuietSlide = !enemyCaptured && abs(dr) >= 2 && abs(dr) == abs(dc)
-                        kings.contains(from) || movedBackward || longQuietSlide
+                        val ad = abs(dr)
+                        val diag = ad == abs(dc)
+                        val movedBackward = dr * forward < 0 && diag
+                        // Odd diagonal >= 3 is impossible for a Man even with captures; even >= 2 requires no capture
+                        val longKingSlide = diag && ((ad >= 3 && ad % 2 == 1) || (!enemyCaptured && ad >= 2))
+                        kings.contains(from) || movedBackward || longKingSlide
                     } else {
                         !manCanReach && movers.any {
-                            kings.contains(it) && abs(toR - it / 8) == abs(toC - it % 8)
+                            kings.contains(it) && (enemyCaptured || abs(toR - it / 8) == abs(toC - it % 8))
                         }
                     }
                     kings.remove(to)
@@ -1415,7 +1436,7 @@ class MakhosOverlayService : AccessibilityService() {
         prevOppCoords = null
     }
 
-    private fun applyOpponentKingTracking(board: Array<IntArray>) {
+    private fun applyOpponentKingTracking(board: Array<IntArray>, prevMyCount: Int? = prevMyCoords?.size) {
         val cur = HashSet<Int>()
         val voted = HashSet<Int>()
         val totalNow = countPieces(board)
@@ -1428,7 +1449,7 @@ class MakhosOverlayService : AccessibilityService() {
                 if (p == MakhosEngine.O_MAN || p == MakhosEngine.O_KING) {
                     val key = r * 8 + c
                     cur.add(key)
-                    if (p == MakhosEngine.O_KING && (!seenStartOfGame || (totalNow < 14 && r > 1))) {
+                    if (p == MakhosEngine.O_KING && (!seenStartOfGame || totalNow <= 8 || (totalNow < 14 && r > 1))) {
                         voted.add(key)
                         if (key !in oppKingVotes) oppKingVotes[key] = SystemClock.uptimeMillis()
                     }
@@ -1436,7 +1457,7 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
         oppKingVotes.keys.retainAll(voted)
-        val myCaptured = prevMyCoords != null && myNow < prevMyCoords!!.size
+        val myCaptured = prevMyCount == null || myNow < prevMyCount
         prevOppCoords = updateKings(cur, prevOppCoords, oppKingCoords, oppKingMissingStreak, 1, 7, myCaptured)
         val nowVote = SystemClock.uptimeMillis()
         val voteWindow = when {
@@ -1452,7 +1473,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
     }
 
-    private fun applyMyKingTracking(board: Array<IntArray>) {
+    private fun applyMyKingTracking(board: Array<IntArray>, prevOppCount: Int? = prevOppCoords?.size) {
         val cur = HashSet<Int>()
         val voted = HashSet<Int>()
         val totalNow = countPieces(board)
@@ -1465,7 +1486,7 @@ class MakhosOverlayService : AccessibilityService() {
                 if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
                     val key = r * 8 + c
                     cur.add(key)
-                    if (p == MakhosEngine.P_KING && (!seenStartOfGame || (totalNow < 14 && r < 6))) {
+                    if (p == MakhosEngine.P_KING && (!seenStartOfGame || totalNow <= 8 || (totalNow < 14 && r < 6))) {
                         voted.add(key)
                         if (key !in myKingVotes) myKingVotes[key] = SystemClock.uptimeMillis()
                     }
@@ -1473,7 +1494,7 @@ class MakhosOverlayService : AccessibilityService() {
             }
         }
         myKingVotes.keys.retainAll(voted)
-        val oppCaptured = prevOppCoords != null && oppNow < prevOppCoords!!.size
+        val oppCaptured = prevOppCount == null || oppNow < prevOppCount
         prevMyCoords = updateKings(cur, prevMyCoords, myKingCoords, myKingMissingStreak, -1, 0, oppCaptured)
         val nowVote = SystemClock.uptimeMillis()
         val voteWindow = when {
@@ -1497,15 +1518,15 @@ class MakhosOverlayService : AccessibilityService() {
         val bookMode = when (currentPlayMode) {
             MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
             MainActivity.MODE_BALANCED -> "safe"
-            else -> "sharp"
+            else -> "safe"
         }
         FreedUciEngine.setBookMode(bookMode)
 
-        // Tuned for maximum strength with pre-warmed 64MB Hash from background opponent-turn pondering.
+        // Tuned for maximum strength with pre-warmed Hash (256 MB on 8 GB RAM) from background opponent-turn pondering.
         // 6–7 piece endgames exceed TB5 and are tactically critical, so they receive >= midgame budget.
         val timeMs = when (currentThinkSpeed) {
             MainActivity.SPEED_BETTING -> when {
-                pieceCount <= 5 -> 120L   // TB5 Clockless solves in <10ms; safe margin on fallback
+                pieceCount <= 5 -> 220L   // TB5 Clockless solves in <10ms; safe margin on cold/fallback
                 pieceCount <= 7 -> 650L   // 6–7 pieces (beyond TB5): deep endgame search to catch traps
                 else -> 500L              // Opening Book <1ms; sharper midgame search with warm TT
             }
@@ -1532,6 +1553,7 @@ class MakhosOverlayService : AccessibilityService() {
                 isForcedWin = freedRes.isForcedWin
             )
         }
+        Log.w("MakhosOverlay", "Freed returned null (ready=${FreedUciEngine.isReady()}); using fallback MakhosEngine")
         val fallback = MakhosEngine.findBestMove(board, isPlayerTurn = true, moveTimeMs = timeMs) ?: return null
         if (gen != boardGen.get()) return null
         return PickResult(
@@ -1884,7 +1906,7 @@ class MakhosOverlayService : AccessibilityService() {
         }
         if (homeOrange >= 4 && homeWhite == 0) return true
         if (homeWhite >= 4 && homeOrange == 0) return false
-        if (lastKnownOrange != null) return lastKnownOrange!!
+        lastKnownOrange?.let { return it }
         val trayGuess = detectPlayerOrangeFromTray(bmp)
         if (trayGuess != null) return trayGuess
         val boardGuess = detectPlayerOrangeFromBoard(bmp, boardLeft, boardTop, cellW, cellH)
@@ -2444,32 +2466,38 @@ class MakhosOverlayService : AccessibilityService() {
         return if (kingHint) MakhosEngine.O_KING else MakhosEngine.O_MAN
     }
 
-    private fun ensureOverlayAttached() {
-        mainHandler.post {
-            if (!autoRunning || arrowOverlayView != null) return@post
-            val wm = windowManager ?: return@post
-            try {
-                val view = MoveArrowOverlayView(this)
-                val params = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    if (Build.VERSION.SDK_INT >= 28) {
-                        layoutInDisplayCutoutMode =
-                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                    }
+    private fun attachOverlayNow() {
+        if (!autoRunning || arrowOverlayView != null) return
+        val wm = windowManager ?: return
+        try {
+            val view = MoveArrowOverlayView(this)
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                if (Build.VERSION.SDK_INT >= 28) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
-                wm.addView(view, params)
-                arrowOverlayView = view
-            } catch (_: Exception) {
             }
+            wm.addView(view, params)
+            arrowOverlayView = view
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ensureOverlayAttached() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            attachOverlayNow()
+        } else {
+            mainHandler.post { attachOverlayNow() }
         }
     }
 
