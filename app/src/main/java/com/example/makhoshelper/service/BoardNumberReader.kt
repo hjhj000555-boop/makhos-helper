@@ -84,18 +84,30 @@ object BoardNumberReader {
         }
     }
 
-    /** ความกว้างตัวเลขมุมขวาบน เป็นสัดส่วนของช่อง */
+    /** ความกว้างตัวเลขมุมขวาบน เป็นสัดส่วนของช่อง (รองรับทุกสกินพื้นกระดานทั้งมืด สว่าง และนีออน) */
     private fun labelWidth(bmp: PixelFrame, cellX: Float, cellY: Float, cellW: Float, cellH: Float): Float? {
-        fun lum(u: Float, v: Float): Float {
+        fun samplePx(u: Float, v: Float): Int {
             val x = (cellX + cellW * u).toInt().coerceIn(0, bmp.width - 1)
             val y = (cellY + cellH * v).toInt().coerceIn(0, bmp.height - 1)
-            val p = bmp.getPixel(x, y)
-            return 0.299f * Color.red(p) + 0.587f * Color.green(p) + 0.114f * Color.blue(p)
+            return bmp.getPixel(x, y)
         }
-        // พื้นไม้อ้างอิงจากมุมซ้ายบนของช่องเดียวกัน
-        var bg = 0f
-        for (i in 0 until 8) for (j in 0 until 8) bg += lum(0.08f + 0.035f * i, 0.07f + 0.033f * j)
-        bg /= 64f
+        // พื้นอ้างอิงจากมุมซ้ายบนของช่องเดียวกัน (ใช้ทั้งค่าความสว่างและ RGB เพื่อรองรับทุกสกินสนาม)
+        var bgR = 0f
+        var bgG = 0f
+        var bgB = 0f
+        for (i in 0 until 8) {
+            val u = 0.08f + 0.035f * i
+            for (j in 0 until 8) {
+                val p = samplePx(u, 0.07f + 0.033f * j)
+                bgR += Color.red(p)
+                bgG += Color.green(p)
+                bgB += Color.blue(p)
+            }
+        }
+        bgR /= 64f
+        bgG /= 64f
+        bgB /= 64f
+        val bgLum = 0.299f * bgR + 0.587f * bgG + 0.114f * bgB
 
         var first = -1
         var last = -1
@@ -104,7 +116,13 @@ object BoardNumberReader {
             val u = 0.50f + 0.50f * (i + 0.5f) / cols
             var bright = 0
             for (j in 0 until 24) {
-                if (kotlin.math.abs(lum(u, 0.05f + 0.28f * (j + 0.5f) / 24) - bg) > 35f) bright++
+                val p = samplePx(u, 0.05f + 0.28f * (j + 0.5f) / 24)
+                val r = Color.red(p).toFloat()
+                val g = Color.green(p).toFloat()
+                val b = Color.blue(p).toFloat()
+                val lumDiff = kotlin.math.abs(0.299f * r + 0.587f * g + 0.114f * b - bgLum)
+                val rgbDiff = (kotlin.math.abs(r - bgR) + kotlin.math.abs(g - bgG) + kotlin.math.abs(b - bgB)) / 3f
+                if (max(lumDiff, rgbDiff) > 35f) bright++
             }
             // คอลัมน์ที่สว่างเกือบทั้งแถบคือขอบช่องข้างๆ ไม่ใช่ตัวเลข
             if (bright in 2..21) {

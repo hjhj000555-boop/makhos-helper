@@ -12,8 +12,8 @@ import kotlin.math.sqrt
  * ลำดับความน่าเชื่อถือ:
  *  1) หมากยังอยู่บ้าน >= 6 ตัวทั้งสองฝั่ง -> แถวล่าง = เรา (confirmed)
  *  2) เปิดกลางเกม: แบ่ง 2 กลุ่ม (2-medoids) แล้วติดป้ายด้วย
- *     กรอบเขียว > กรอบทอง+วงแหวนเจ้าของตา > หมากธรรมดาที่ยืนแถวสุดขอบ
- *     > สีส้ม/ขาวตามสกินที่ตรวจพบ > สกินของเราที่เคยจำ (แยกตามฝั่งผู้เดินก่อน)
+ *     กรอบเขียว > กรอบทอง+วงแหวนเจ้าของตา > สีส้ม/ขาวตามทิศเลขกระดาน
+ *     > หมากธรรมดาที่ยืนแถวสุดขอบ > สกินของเราที่เคยจำ (แยกตามฝั่งผู้เดินก่อน)
  *     > ตำแหน่งบนล่าง (เฉพาะเมื่อห่างกันชัด)
  *  ถ้าไม่มีหลักฐานพอ จะคืน null แทนการเดา
  *
@@ -335,21 +335,22 @@ class PieceSideClassifier(
                 return if (aHasGold == goldIsMine) 1 else -1
             }
         }
-        // 3) หมากธรรมดาที่ยืนแถวสุดขอบ: แถวล่าง = เรา, แถวบน = คู่แข่ง (ถ้าเป็นฮอสต้องเลื่อนขั้นแล้ว)
-        val sa = rowScore(a, ev)
-        val sb = rowScore(b, ev)
-        if (sa != sb) return if (sa > sb) 1 else -1
-        // 4) สีส้ม/ขาวของหมากเทียบกับสีที่ระบบรู้ว่าเราถืออยู่
+        // 3) สีส้ม/ขาวของหมากเทียบกับทิศเลขกระดาน (BoardNumberReader) — อยู่เหนือ rowScore เพื่อกันสลับฝั่งปลายกระดาน
         val orange = ev.ourIsOrange
         val votes = ev.colorVotes
         if (orange != null && votes != null) {
             val ca = a.sumOf { votes[it] }
             val cb = b.sumOf { votes[it] }
-            if (kotlin.math.abs(ca - cb) >= 2) {
+            val oppositeSides = (ca > 0 && cb < 0) || (ca < 0 && cb > 0)
+            if (oppositeSides && kotlin.math.abs(ca - cb) >= 2) {
                 val aMoreOrange = ca > cb
                 return if (aMoreOrange == orange) 1 else -1
             }
         }
+        // 4) หมากธรรมดาที่ยืนแถวสุดขอบ: แถวล่าง = เรา, แถวบน = คู่แข่ง (ถ้าเป็นฮอสต้องเลื่อนขั้นแล้ว)
+        val sa = rowScore(a, ev)
+        val sb = rowScore(b, ev)
+        if (sa != sb) return if (sa > sb) 1 else -1
         // 5) สกินของเราจากแมตช์ก่อน (เลือกช่องที่ตรงกับฝั่งผู้เดินก่อน)
         loadSaved()
         val cands = savedCandidates(ev.ourIsOrange)
@@ -494,17 +495,55 @@ class PieceSideClassifier(
         if (now - mismatchSince >= MISMATCH_MS) dropPrototypes()
     }
 
-    /** ป้ายที่ยังไม่ confirmed: ถ้าหลักฐานตำแหน่ง (กรอบเขียว/ทอง/แถวสุดขอบ) ขัดแย้งซ้ำๆ ให้สลับ */
+    /** ป้ายฝั่ง: ตรวจแย้งด้วยสีจากทิศเลขกระดาน (ทำงานแม้ confirmed) และหลักฐานตำแหน่งเมื่อยังไม่ confirmed */
     private fun checkVeto(
         clean: List<Int>,
         feats: Array<FloatArray?>,
         ev: Evidence,
         now: Long
     ) {
-        if (confirmed) return
+        fun sideAt(k: Int): Int? = feats[k]?.let { sideOf(it) }
+
+        // 0) ourIsOrange + colorVotes Veto: ทำงานได้แม้ confirmed == true เพื่อกันค้างสีเก่าเมื่อสลับสีในเกม 2
+        val orange = ev.ourIsOrange
+        val votes = ev.colorVotes
+        var colorAgreed = false
+        if (orange != null && votes != null) {
+            var mineVote = 0
+            var oppVote = 0
+            for (k in clean) {
+                val s = sideAt(k) ?: continue
+                val v = votes[k]
+                if (s == MINE) mineVote += v else if (s == OPP) oppVote += v
+            }
+            val oppositeSides = (mineVote > 0 && oppVote < 0) || (mineVote < 0 && oppVote > 0)
+            if (oppositeSides && kotlin.math.abs(mineVote - oppVote) >= 2) {
+                val mineIsOrange = mineVote > oppVote
+                if (mineIsOrange != orange) {
+                    if (vetoSince == 0L) vetoSince = now
+                    vetoHits++
+                    if (vetoHits >= 2 && now - vetoSince >= VETO_MS) {
+                        mine = opp.also { opp = mine }
+                        mineKing = oppKing.also { oppKing = mineKing }
+                        flipped = true
+                        vetoSince = 0L
+                        vetoHits = 0
+                    }
+                    return
+                }
+                colorAgreed = true
+            }
+        }
+        if (confirmed) {
+            if (colorAgreed) {
+                vetoSince = 0L
+                vetoHits = 0
+            }
+            return
+        }
+
         var evidence = false
         var contradiction = false
-        fun sideAt(k: Int): Int? = feats[k]?.let { sideOf(it) }
 
         val marked = clean.filter { it in ev.green }
         if (marked.isNotEmpty()) {
@@ -519,7 +558,11 @@ class PieceSideClassifier(
                 if (gold.none { sideAt(it) == want }) contradiction = true
             }
         }
-        if (!evidence) {
+        if (!evidence && colorAgreed) {
+            evidence = true
+        }
+        // ห้ามใช้ bottomMen/topMen (row 0/7) สั่งสลับฝั่งเมื่อเข้ากลาง/ปลายกระดาน (clean.size <= 12)
+        if (!evidence && clean.size > 12) {
             val bottomMen = clean.filter { it / 8 == 7 && it !in ev.visualKings }
             val topMen = clean.filter { it / 8 == 0 && it !in ev.visualKings }
             if (bottomMen.isNotEmpty() || topMen.isNotEmpty()) {

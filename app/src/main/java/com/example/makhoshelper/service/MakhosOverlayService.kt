@@ -2436,7 +2436,7 @@ class MakhosOverlayService : AccessibilityService() {
                 occ.add(k)
                 feats[k] = feature()
                 if (code == MakhosEngine.O_KING) visualKings.add(k)
-                if (role == 0) colorVotes[k] = detectCellColorVote(bitmap, cellX, cellY, cellW, cellH)
+                if (role <= 1) colorVotes[k] = detectCellColorVote(bitmap, cellX, cellY, cellW, cellH)
                 if (role >= 2) masked.add(k)
             }
         }
@@ -3246,12 +3246,23 @@ class MakhosOverlayService : AccessibilityService() {
         if (total == 0) return MakhosEngine.EMPTY
         val bgDiffPct = bgDiff * 100f / total
         val arrowFrac = arrowPx.toFloat() / max(1, sampled)
+        val centerLumMean = if (centerCnt > 0) centerLumSum / centerCnt else 0.0
+        val centerLumStd = if (centerCnt > 0) {
+            sqrt(max(0.0, centerLumSqSum / centerCnt - centerLumMean * centerLumMean))
+        } else 0.0
         val minBgDiff = when {
             arrowRole >= 2 -> 52f
             arrowRole == 0 && arrowFrac in 0.04f..0.60f -> 48f
             else -> 45f
         }
-        if (bgDiffPct < minBgDiff) return MakhosEngine.EMPTY
+        if (bgDiffPct < minBgDiff) {
+            // Skin-agnostic fallback for dark/split/low-contrast caps (e.g., Yin-Yang or dark cap on black tile):
+            // requires textured interior (immune to hollow overlay/previous-move rings) + crisp 3D circular rim.
+            val minFallbackBg = if (arrowRole >= 2) 28f else 18f
+            if (bgDiffPct < minFallbackBg || centerLumStd < 13.0) return MakhosEngine.EMPTY
+            val rimContrast = measureCapRimContrast(bmp, cellX, cellY, cellW, cellH, bg, arrowRole)
+            if (rimContrast < 75f) return MakhosEngine.EMPTY
+        }
 
         val whitePct = whiteCnt * 100f / total
         val tealPct = tealCnt * 100f / total
@@ -3261,10 +3272,6 @@ class MakhosOverlayService : AccessibilityService() {
         val meanLum = sumLum / total
         val meanSat = sumSat / total
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
-        val centerLumMean = if (centerCnt > 0) centerLumSum / centerCnt else 0.0
-        val centerLumStd = if (centerCnt > 0) {
-            sqrt(max(0.0, centerLumSqSum / centerCnt - centerLumMean * centerLumMean))
-        } else 0.0
 
         // Previous-move ring (orange circle on an empty square): perfectly flat interior, no cap texture
         // and no white/teal highlights. Real caps always carry shading, a logo or a white rim.
@@ -3282,7 +3289,7 @@ class MakhosOverlayService : AccessibilityService() {
         val maxW = max(sWM, sWK)
 
         // Reject fading capture explosion smoke/burn marks so they never become phantom opponent pieces
-        if (bgDiffPct < 80f && orangePct < 5.0f && tealPct < 2.0f && maxW < 0.65f && (meanLum < 105.0 || centerLumStd < 18.0) && meanSat > 45.0 && !known()) {
+        if (bgDiffPct < 80f && orangePct < 5.0f && tealPct < 2.0f && maxW < 0.65f && (meanLum < 105.0 && centerLumStd < 18.0) && meanSat > 45.0 && !known()) {
             return MakhosEngine.EMPTY
         }
 
@@ -3295,96 +3302,75 @@ class MakhosOverlayService : AccessibilityService() {
             (maxW >= 0.72f && maxW > maxO + 0.03f && (tealPct < 2.0f || orangePct < 4.0f))
         val isOrangeKing = sOK >= 0.72f && sOK > sOM + 0.10f
         val isWhiteKing = sWK >= 0.72f && sWK > sWM + 0.14f
-        val provenSingleMan = (sOM >= 0.70f && sOM >= sOK - 0.02f) ||
-            (sWM >= 0.70f && sWM >= sWK + 0.12f)
-
-        // คืนแค่ "มีหมาก + ลายเหมือนฮอสไหม" ส่วนฝั่งตัดสินใน PieceSideClassifier
-        val templateKing = if (isDefaultOrange && !isDefaultWhite) isOrangeKing else isWhiteKing
-        // Skin-independent geometry: a King is two stacked caps; never override a proven single-cap template match
-        val kingHint = templateKing || (!provenSingleMan && detectVisualKing(bmp, cellX, cellY, cellW, cellH))
-        return if (kingHint) MakhosEngine.O_KING else MakhosEngine.O_MAN
+        // คืนแค่ "มีหมาก + ลายฮอสเฉพาะสกินมาตรฐาน" ส่วนสกินฝาหมากอื่นทั้งหมดใช้กฎหมากฮอส (แถวเข้าฮอส/การเดินฮอส)
+        // เพื่อไม่ให้ลายฝาแบบไม่สมมาตร (เช่น หยินหยาง ทอง หรือโลโก้) หลอนเป็นฮอส
+        val templateKing = when {
+            isDefaultOrange && !isDefaultWhite -> isOrangeKing
+            isDefaultWhite && !isDefaultOrange -> isWhiteKing
+            else -> false
+        }
+        return if (templateKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
     }
 
     /**
-     * Skin-independent King ("ฮอส") detector calibrated on real screenshots.
-     * A Man is a single round cap: its brightness profile mirrors around the cell centre (axis ~0.48-0.51).
-     * A King is two caps stacked with the upper one shifted up-left, so the best mirror axis moves to the
-     * right while the cap interior stays textured (the lower cap's curved shadow rim breaks symmetry).
-     * Arrow pixels are ignored; needs enough clean samples or it answers false.
+     * Skin-agnostic radial rim contrast around a circular cap boundary (r=0.30/0.37 vs r=0.45).
+     * Skips the top-right square-number corner and overlay arrow pixels/shaft artifacts.
      */
-    private fun detectVisualKing(bmp: PixelFrame, cellX: Float, cellY: Float, cellW: Float, cellH: Float): Boolean {
-        // (a) the cap core must be textured (flat/single silver cap coreStd ~15.5-18.9 < 26.0)
-        var n = 0
-        var sum = 0.0
-        var sumSq = 0.0
-        for (j in 0 until 15) {
-            val dv = (j - 7) / 7f * 0.22f
-            for (i in 0 until 15) {
-                val du = (i - 7) / 7f * 0.22f
-                if (du * du + dv * dv > 0.22f * 0.22f) continue
-                val x = (cellX + cellW * (0.49f + du)).toInt().coerceIn(0, bmp.width - 1)
-                val y = (cellY + cellH * (0.53f + dv)).toInt().coerceIn(0, bmp.height - 1)
-                val p = bmp.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                if (isOverlayArrowPixel(r, g, b)) continue
-                val l = 0.299 * r + 0.587 * g + 0.114 * b
-                n++
-                sum += l
-                sumSq += l * l
-            }
-        }
-        if (n < 40) return false
-        val mean = sum / n
-        val coreStd = sqrt(max(0.0, sumSq / n - mean * mean))
-        if (coreStd < 26.0) return false
+    private fun measureCapRimContrast(
+        bmp: PixelFrame,
+        cellX: Float,
+        cellY: Float,
+        cellW: Float,
+        cellH: Float,
+        bg: FloatArray,
+        arrowRole: Int
+    ): Float {
+        val rays = 24
+        var sum = 0f
+        var valid = 0
+        val stepAngle = (2.0 * Math.PI) / rays
+        for (i in 0 until rays) {
+            val ang = stepAngle * i
+            val ca = cos(ang).toFloat()
+            val sa = sin(ang).toFloat()
+            val uOut = 0.5f + 0.45f * ca
+            val vOut = 0.5f + 0.45f * sa
+            // Ignore top-right square number label corner
+            if (uOut > 0.55f && vOut < 0.32f) continue
 
-        // (b) horizontal mirror-axis search over five interior luminance scan lines
-        val vs = floatArrayOf(0.38f, 0.44f, 0.50f, 0.56f, 0.62f)
-        val prof = Array(vs.size) { DoubleArray(101) }
-        for (vi in vs.indices) {
-            val y = (cellY + cellH * vs[vi]).toInt().coerceIn(0, bmp.height - 1)
-            for (ui in 0..100) {
-                val x = (cellX + cellW * (ui * 0.01f)).toInt().coerceIn(0, bmp.width - 1)
-                val p = bmp.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                prof[vi][ui] = if (isOverlayArrowPixel(r, g, b)) -1.0 else 0.299 * r + 0.587 * g + 0.114 * b
-            }
+            val xOut = (cellX + cellW * uOut).toInt().coerceIn(0, bmp.width - 1)
+            val yOut = (cellY + cellH * vOut).toInt().coerceIn(0, bmp.height - 1)
+            val pOut = bmp.getPixel(xOut, yOut)
+            val rOut = Color.red(pOut)
+            val gOut = Color.green(pOut)
+            val bOut = Color.blue(pOut)
+            val nearOut = arrowRole >= 2 && isNearArrowShaft(xOut, yOut, cellX, cellY, cellW, cellH, arrowRole)
+            if (isOverlayArrowPixel(rOut, gOut, bOut) || isArrowShaftArtifact(rOut, gOut, bOut, bg, nearOut)) continue
+
+            val xIn = (cellX + cellW * (0.5f + 0.30f * ca)).toInt().coerceIn(0, bmp.width - 1)
+            val yIn = (cellY + cellH * (0.5f + 0.30f * sa)).toInt().coerceIn(0, bmp.height - 1)
+            val pIn = bmp.getPixel(xIn, yIn)
+            val rIn = Color.red(pIn)
+            val gIn = Color.green(pIn)
+            val bIn = Color.blue(pIn)
+            val nearIn = arrowRole >= 2 && isNearArrowShaft(xIn, yIn, cellX, cellY, cellW, cellH, arrowRole)
+            if (isOverlayArrowPixel(rIn, gIn, bIn) || isArrowShaftArtifact(rIn, gIn, bIn, bg, nearIn)) continue
+
+            val xMid = (cellX + cellW * (0.5f + 0.37f * ca)).toInt().coerceIn(0, bmp.width - 1)
+            val yMid = (cellY + cellH * (0.5f + 0.37f * sa)).toInt().coerceIn(0, bmp.height - 1)
+            val pMid = bmp.getPixel(xMid, yMid)
+            val rMid = Color.red(pMid)
+            val gMid = Color.green(pMid)
+            val bMid = Color.blue(pMid)
+            val nearMid = arrowRole >= 2 && isNearArrowShaft(xMid, yMid, cellX, cellY, cellW, cellH, arrowRole)
+            val midSkip = isOverlayArrowPixel(rMid, gMid, bMid) || isArrowShaftArtifact(rMid, gMid, bMid, bg, nearMid)
+
+            val dIn = (abs(rIn - rOut) + abs(gIn - gOut) + abs(bIn - bOut)).toFloat()
+            val dMid = if (midSkip) 0f else (abs(rMid - rOut) + abs(gMid - gOut) + abs(bMid - bOut)).toFloat()
+            sum += max(dIn, dMid)
+            valid++
         }
-        fun mirrorErr(uc: Int): Double {
-            var err = 0.0
-            var cnt = 0
-            for (row in prof) {
-                for (d in 4..34) {
-                    val ia = uc - d
-                    val ib = uc + d
-                    if (ia < 4 || ib > 96) continue
-                    val a = row[ia]
-                    val b = row[ib]
-                    if (a < 0.0 || b < 0.0) continue
-                    err += abs(a - b)
-                    cnt++
-                }
-            }
-            return if (cnt >= 85) err / cnt else Double.MAX_VALUE
-        }
-        var bestErr = Double.MAX_VALUE
-        var bestUc = 0
-        for (uc in 44..66) {
-            val e = mirrorErr(uc)
-            if (e < bestErr) {
-                bestErr = e
-                bestUc = uc
-            }
-        }
-        if (bestErr >= 1e8) return false
-        val err50 = mirrorErr(50)
-        if (err50 >= 1e8) return false
-        val asym = err50 - bestErr
-        return bestErr >= 12.3 && ((bestUc >= 54 && asym >= 3.0) || (bestUc >= 52 && asym >= 5.5 && bestErr >= 12.7))
+        return if (valid >= 12) sum / valid else 0f
     }
 
     private fun attachOverlayNow() {
