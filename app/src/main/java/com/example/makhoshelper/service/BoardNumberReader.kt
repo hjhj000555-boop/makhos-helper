@@ -5,6 +5,47 @@ import android.graphics.Color
 import kotlin.math.max
 
 /**
+ * Reusable ARGB IntArray snapshot of a Bitmap so vision scans read plain array elements in Kotlin
+ * with a single JNI copy (Bitmap.getPixels) instead of tens of thousands of Bitmap.getPixel calls.
+ */
+class PixelFrame(
+    var pixels: IntArray = IntArray(0),
+    var width: Int = 0,
+    var height: Int = 0
+) {
+    fun loadFrom(bmp: Bitmap): PixelFrame {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) {
+            width = 0
+            height = 0
+            return this
+        }
+        val need = w * h
+        if (pixels.size < need) {
+            pixels = IntArray(need)
+        }
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        width = w
+        height = h
+        return this
+    }
+
+    fun clear() {
+        pixels = IntArray(0)
+        width = 0
+        height = 0
+    }
+
+    fun getPixel(x: Int, y: Int): Int {
+        if (width <= 0 || height <= 0) return 0
+        val cx = x.coerceIn(0, width - 1)
+        val cy = y.coerceIn(0, height - 1)
+        return pixels[cy * width + cx]
+    }
+}
+
+/**
  * บอกทิศเลขช่องจากเลขที่พิมพ์บนกระดาน โดยดูแค่ว่าเป็นเลข 1 หรือ 2 หลัก
  * ไม่ขึ้นกับสกินหมากเลย
  * คืน true = เลขแบบ orange (1..32 บนลงล่าง), false = แบบ white (32..1), null = ไม่ชัด
@@ -13,7 +54,7 @@ object BoardNumberReader {
     private const val TWO_DIGIT_WIDTH = 0.23f
 
     fun detectOrange(
-        bmp: Bitmap,
+        bmp: PixelFrame,
         boardLeft: Float,
         boardTop: Float,
         cellW: Float,
@@ -44,7 +85,7 @@ object BoardNumberReader {
     }
 
     /** ความกว้างตัวเลขมุมขวาบน เป็นสัดส่วนของช่อง */
-    private fun labelWidth(bmp: Bitmap, cellX: Float, cellY: Float, cellW: Float, cellH: Float): Float? {
+    private fun labelWidth(bmp: PixelFrame, cellX: Float, cellY: Float, cellW: Float, cellH: Float): Float? {
         fun lum(u: Float, v: Float): Float {
             val x = (cellX + cellW * u).toInt().coerceIn(0, bmp.width - 1)
             val y = (cellY + cellH * v).toInt().coerceIn(0, bmp.height - 1)

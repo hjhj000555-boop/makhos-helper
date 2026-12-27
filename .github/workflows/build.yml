@@ -59,6 +59,19 @@ jobs:
           grep -q 'tbc_open(s->clockless_tb_dir, 5U,' native/freed_uci.c
           grep -q 'freed_piece_count(s->state) <= 7 ? 5U : 4U' native/freed_uci.c
 
+          # Prevent Android 12 THP compaction stall on TT allocation and pre-allocate SMP/TT during isready warmup
+          sed -i 's/#if defined(MADV_HUGEPAGE)/#if 0/' native/core/search_types.h
+          grep -q '#if 0' native/core/search_types.h
+          python3 - << 'PYEOF'
+          p = "native/freed_uci.c"
+          s = open(p, encoding="utf-8").read()
+          old = 'static void cmd_isready(FreedUciSession *s) {\n    (void)ensure_nnue_loaded(s, true);\n    if (s->rules == FREED_RULES_INVINCIBLE2 && s->clockless_tb_dir[0] != \'\\0\') {\n        (void)ensure_tbc_loaded(s, true);\n    }\n    uci_send(s, "readyok");\n}'
+          new = 'static void cmd_isready(FreedUciSession *s) {\n    (void)ensure_nnue_loaded(s, true);\n    if (s->rules == FREED_RULES_INVINCIBLE2 && s->clockless_tb_dir[0] != \'\\0\') {\n        (void)ensure_tbc_loaded(s, true);\n    }\n    if (!s->ops->nnue_compiled || s->nnue_loaded) {\n        void *warm_handle = NULL;\n        bool warm_smp = false;\n        (void)ensure_search_handle(s, s->threads, s->hash_mb, &warm_handle, &warm_smp);\n    }\n    uci_send(s, "readyok");\n}'
+          assert old in s, "cmd_isready block not found"
+          open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+          PYEOF
+          grep -q 'warm_handle' native/freed_uci.c
+
           # Flags mirror the upstream Makefile ARM64 path (no legacy V2 feature macros: freed_config.h rejects them).
           mkdir -p /tmp/freed_objs
           BASE="-O3 -flto=thin -mllvm -align-all-functions=5 -std=c17 -fno-math-errno -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -Inative -fPIE"

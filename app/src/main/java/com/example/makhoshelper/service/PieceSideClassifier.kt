@@ -1,6 +1,5 @@
 package com.example.makhoshelper.service
 
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.SystemClock
 import kotlin.math.max
@@ -100,7 +99,7 @@ class PieceSideClassifier(
     }
 
     fun feature(
-        bmp: Bitmap,
+        bmp: PixelFrame,
         cellX: Float,
         cellY: Float,
         cellW: Float,
@@ -194,8 +193,11 @@ class PieceSideClassifier(
             lastOurOrange = ourIsOrange
             val ev = Evidence(brackets, goldBrackets, ringOwner, visualKings, ourIsOrange, colorVotes)
 
+            // เริ่มกระดานใหม่ (หรือสลับสีในเกม 2): ยืนยันฝั่งจากแถวบ้านทันทีในเฟรมแรกไม่ต้องรอ STABLE_MS
+            val fullHomeLayout = clean.count { it / 8 <= 1 } >= 7 && clean.count { it / 8 >= 6 } >= 7
+            val enrolledImmediate = ((!ready || !confirmed || fullHomeLayout) && enrollFromHomeRows(clean, feats))
             // เรียนรู้เฉพาะเมื่อตำแหน่งนิ่ง กันเฟรมกลางแอนิเมชัน
-            if (now - pendSince >= STABLE_MS) {
+            if (!enrolledImmediate && now - pendSince >= STABLE_MS) {
                 if (!enrollFromHomeRows(clean, feats)) {
                     if (!ready) {
                         enrollByClustering(clean, feats, ev)

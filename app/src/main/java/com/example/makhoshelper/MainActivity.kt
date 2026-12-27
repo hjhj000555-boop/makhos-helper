@@ -540,7 +540,7 @@ class MainActivity : AppCompatActivity() {
             container,
             SPEED_BETTING,
             "🎯 โหมดมหากษัตริย์ (เรียลไทม์ • เส้นบอก • ไร้เสียง)",
-            "จับภาพ 30 FPS • วาดลูกศรนำทางทันทีไม่มีเสียง • กดผ่านเส้นได้ • Freed V3 Adaptive 0.20–0.90 วิ"
+            "จับภาพ 30 FPS • วาดลูกศรนำทางทันทีไม่มีเสียง • กดผ่านเส้นได้ • Freed V3 Adaptive 0.18–0.75 วิ"
         )
         addSpeedOption(
             container,

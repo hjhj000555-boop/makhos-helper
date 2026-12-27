@@ -44,6 +44,7 @@ object FreedUciEngine {
     @Volatile private var activeSearchReq = 0
     @Volatile private var activeIsPlayerTurn = false
     @Volatile private var pendingNewGame = false
+    @Volatile private var ttDirty = false
     private var playerSearchCount = 0
 
     // Legal-move history tracker for repetition & 80-ply draw-clock awareness
@@ -104,12 +105,29 @@ object FreedUciEngine {
         }
     }
 
-    private fun stopSearchInternal(expectedReq: Int = 0) {
-        if (!searching) return
+    /**
+     * Non-blocking abort for background opponent-turn pondering: sends UCI 'stop' outside synchronized(this)
+     * as soon as our turn begins so the worker never stalls waiting for a ponder search to expire.
+     */
+    fun abortPonderAsync() {
+        synchronized(reqLock) {
+            if (playerSearchCount > 0) return
+            val isPonderKey = latestKey?.startsWith("PONDER|") == true
+            if (!isPonderKey && !(searching && !activeIsPlayerTurn)) return
+            latestKey = null
+            latestReq.incrementAndGet()
+            stopSearchInternal(onlyIfPonder = true)
+        }
+    }
+
+    private fun stopSearchInternal(expectedReq: Int = 0, onlyIfPonder: Boolean = false) {
         val w = writer ?: return
         try {
             synchronized(w) {
-                if (searching && (expectedReq == 0 || activeSearchReq == expectedReq)) {
+                if (searching &&
+                    (!onlyIfPonder || !activeIsPlayerTurn) &&
+                    (expectedReq == 0 || activeSearchReq == expectedReq)
+                ) {
                     w.write("stop\n")
                     w.flush()
                 }
@@ -147,7 +165,6 @@ object FreedUciEngine {
     }
 
     fun newGame() {
-        pendingNewGame = true
         resetHistory()
         synchronized(reqLock) {
             latestKey = null
@@ -155,7 +172,12 @@ object FreedUciEngine {
             stopSearchInternal()
         }
         clearSearchCache()
-        controlExecutor.execute { newGameBlocking() }
+        if (ttDirty && initialized && process?.isAlive == true) {
+            pendingNewGame = true
+            controlExecutor.execute { newGameBlocking() }
+        } else {
+            pendingNewGame = false
+        }
     }
 
     fun resetHistory() {
@@ -178,6 +200,7 @@ object FreedUciEngine {
             val line = pollLine(q, deadline) ?: break
             if (line.trim() == "readyok") {
                 pendingNewGame = false
+                ttDirty = false
                 return true
             }
         }
@@ -233,6 +256,7 @@ object FreedUciEngine {
         searching = false
         activeSearchReq = 0
         pendingNewGame = false
+        ttDirty = false
         appliedBookMode = ""
         doneKey = null
         doneResult = null
@@ -437,7 +461,7 @@ object FreedUciEngine {
                 return false
             }
 
-            // 2..4 Lazy SMP threads; 256 MB Hash on 8 GB+ RAM, 128 MB on 4–6 GB, 64 MB below.
+            // 2..4 Lazy SMP threads; 128 MB Hash on 4 GB+ RAM (fast ucinewgame & zero compaction stalls), 64 MB below.
             val threads = searchThreads()
             val hashMb = optimalHashMb(ctx)
             setOpt(w, "Threads", threads.toString())
@@ -505,6 +529,7 @@ object FreedUciEngine {
                 return false
             }
             lastStartFailAtMs = 0L
+            ttDirty = false
             initialized = true
             val tags = ArrayList<String>(5)
             tags.add("${threads}T")
@@ -534,12 +559,8 @@ object FreedUciEngine {
             val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val mi = ActivityManager.MemoryInfo()
             am?.getMemoryInfo(mi)
-            // Account for kernel/GPU carveout: 8 GB devices report ~7.1–7.7 GB, 4 GB report ~3.5–3.8 GB
-            when {
-                mi.totalMem >= 6_400_000_000L -> 256
-                mi.totalMem >= 3_200_000_000L -> 128
-                else -> 64
-            }
+            // 128 MB is optimal for 4T blitz games on 4–8+ GB RAM: fast ucinewgame (<15ms) and zero THP compaction stalls
+            if (mi.totalMem >= 3_200_000_000L) 128 else 64
         } catch (_: Exception) {
             64
         }
@@ -936,7 +957,11 @@ object FreedUciEngine {
             // Drain any stale buffered lines so we never read a previous search's bestmove
             q.clear()
 
-            if (pendingNewGame && !flushNewGameLocked(w, q)) {
+            // On Game 2 Move 1 (16-piece opening), Opening Book does not read TT; answer in <1ms first,
+            // then flush ucinewgame cleanly in background right after this search finishes.
+            val deferNewGameForBook = pendingNewGame && isPlayerTurn &&
+                countPieces(board) == 16 && options.contains("OwnBook")
+            if (pendingNewGame && !deferNewGameForBook && !flushNewGameLocked(w, q)) {
                 shutdownLocked("Freed V3 กำลังรีสตาร์ต...")
                 return null
             }
@@ -946,19 +971,21 @@ object FreedUciEngine {
                 appliedBookMode = mode
             }
 
-            send(w, positionCmd)
             synchronized(w) {
                 activeSearchReq = reqId
                 activeIsPlayerTurn = isPlayerTurn
                 searching = true
-                w.write("go movetime $moveTimeMs\n")
+                w.write(positionCmd)
+                w.write("\ngo movetime ")
+                w.write(moveTimeMs.toString())
+                w.write("\n")
                 if (reqId != latestReq.get()) {
                     w.write("stop\n")
                 }
                 w.flush()
             }
 
-            // Hard watchdog: send UCI 'stop' if search exceeds budget by >180ms; guard with synchronized(w)
+            // Hard watchdog: send UCI 'stop' if search exceeds budget by >80ms; guard with synchronized(w)
             // and activeSearchReq so a late watchdog can never send 'stop' into a subsequent search.
             val finished = AtomicBoolean(false)
             val stopFuture = stopWatchdog.schedule({
@@ -970,7 +997,7 @@ object FreedUciEngine {
                         }
                     }
                 } catch (_: Exception) { }
-            }, moveTimeMs + 180L, TimeUnit.MILLISECONDS)
+            }, moveTimeMs + 80L, TimeUnit.MILLISECONDS)
 
             var gotReply = false
             var gotEof = false
@@ -984,7 +1011,7 @@ object FreedUciEngine {
             var bookHit = false
             var tbDecisive = 0L
             var maxDepthSeen = 0
-            val deadline = SystemClock.elapsedRealtime() + moveTimeMs + 1400L
+            val deadline = SystemClock.elapsedRealtime() + moveTimeMs + 900L
             try {
                 while (SystemClock.elapsedRealtime() < deadline) {
                     val line = pollLineRaw(q, deadline)
@@ -1123,6 +1150,12 @@ object FreedUciEngine {
                     }
                 }
                 stopFuture.cancel(false)
+                if (!bookHit && maxDepthSeen > 1) {
+                    ttDirty = true
+                }
+                if (deferNewGameForBook && pendingNewGame) {
+                    controlExecutor.execute { newGameBlocking() }
+                }
             }
 
             if (!gotReply) {
