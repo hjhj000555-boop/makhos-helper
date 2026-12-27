@@ -178,10 +178,16 @@ class MakhosOverlayService : AccessibilityService() {
     private var prevPieceCount: Int = 0
     private var seenStartOfGame = false
     private val oppKingCoords = HashSet<Int>()
+    private val oppProvenKingCoords = HashSet<Int>()
     private val oppKingVotes = HashMap<Int, Long>()
+    private val oppKingVoteStreak = HashMap<Int, Int>()
+    private val oppKingNonVisualStreak = HashMap<Int, Int>()
     private var prevOppCoords: Set<Int>? = null
     private val myKingCoords = HashSet<Int>()
+    private val myProvenKingCoords = HashSet<Int>()
     private val myKingVotes = HashMap<Int, Long>()
+    private val myKingVoteStreak = HashMap<Int, Int>()
+    private val myKingNonVisualStreak = HashMap<Int, Int>()
     private var prevMyCoords: Set<Int>? = null
 
     private data class PickResult(
@@ -464,10 +470,16 @@ class MakhosOverlayService : AccessibilityService() {
         prevPieceCount = 0
         seenStartOfGame = false
         oppKingCoords.clear()
+        oppProvenKingCoords.clear()
         oppKingVotes.clear()
+        oppKingVoteStreak.clear()
+        oppKingNonVisualStreak.clear()
         prevOppCoords = null
         myKingCoords.clear()
+        myProvenKingCoords.clear()
         myKingVotes.clear()
+        myKingVoteStreak.clear()
+        myKingNonVisualStreak.clear()
         prevMyCoords = null
         lastSpokenMySig = null
         lastPonderKey = null
@@ -663,9 +675,9 @@ class MakhosOverlayService : AccessibilityService() {
         val h = frame.height.toFloat()
         val landscape = w > h
 
-        val defSize = if (landscape) h * 0.9704f else w
-        val defLeft = if (landscape) (w - defSize - h * 0.0169f) else 0f
-        val defTop = if (landscape) (h * 0.0141f) else (h * 0.277f)
+        val defSize = if (landscape) h * 0.9645f else w
+        val defLeft = if (landscape) (w - defSize - h * 0.0200f) else 0f
+        val defTop = if (landscape) (h * 0.0170f) else (h * 0.277f)
 
         // 0) Guard: stay silent when no 8x8 checkerboard is visible (works across all board skins)
         //    Keep match memory (Kings, side color, forced-win, move lock, Freed 128MB Hash) intact for up to 2 minutes
@@ -1280,11 +1292,18 @@ class MakhosOverlayService : AccessibilityService() {
         lastLabelReadAtMs = 0L
         wasForcedWin = false
         oppKingCoords.clear()
+        oppProvenKingCoords.clear()
         oppKingVotes.clear()
+        oppKingVoteStreak.clear()
+        oppKingNonVisualStreak.clear()
         prevOppCoords = null
         myKingCoords.clear()
+        myProvenKingCoords.clear()
         myKingVotes.clear()
+        myKingVoteStreak.clear()
+        myKingNonVisualStreak.clear()
         prevMyCoords = null
+        sides.allowReEnroll()
         waitingOppBoardSig = null
         waitingOppSinceMs = 0L
         lastSpokenKey = null
@@ -1404,11 +1423,15 @@ class MakhosOverlayService : AccessibilityService() {
 
         // Reset ALL match-scoped trackers & Freed TT if a new match/rematch started
         val curPieceCount = countPieces(board)
+        val openingLayout = isOpeningLayout(board)
         if (isNewMatchBoard(board, curPieceCount)) {
             resetForNewMatch(curPieceCount)
         }
-        if (curPieceCount >= 14) {
+        if (curPieceCount >= 14 || openingLayout) {
             seenStartOfGame = true
+        }
+        if (curPieceCount >= 15 && openingLayout) {
+            clearKingTrackersForOpening()
         }
         prevPieceCount = curPieceCount
 
@@ -1489,7 +1512,9 @@ class MakhosOverlayService : AccessibilityService() {
         if (!ownCutOff && baseline != null) {
             val preview = previewKingTrackedBoard(board)
             val plies = if (lastBaselineWasPlayerTurn) 2 else 1
-            if (FreedUciEngine.isLegalTransition(baseline, lastBaselineWasPlayerTurn, preview, plies)) {
+            val legalOrDemotable = FreedUciEngine.isLegalTransition(baseline, lastBaselineWasPlayerTurn, preview, plies) ||
+                findDemotableFakeKings(baseline, lastBaselineWasPlayerTurn, preview, plies) != null
+            if (legalOrDemotable) {
                 illegalTransKey = null
                 illegalTransSinceUptimeMs = 0L
             } else {
@@ -1513,6 +1538,10 @@ class MakhosOverlayService : AccessibilityService() {
         val prevOppBefore = prevOppCoords?.size
         applyOpponentKingTracking(board, prevMyBefore)
         applyMyKingTracking(board, prevOppBefore)
+        if (baseline != null) {
+            val reconcilePlies = if (ownCutOff && lastBaselineWasPlayerTurn) 1 else if (lastBaselineWasPlayerTurn) 2 else 1
+            reconcileFakeKingsByRules(baseline, lastBaselineWasPlayerTurn, board, reconcilePlies)
+        }
         sides.learnKings(myKingCoords, oppKingCoords)
 
         // Piece counts never rise mid-game, so a higher count is a misread (arrow shadow, smoke, sparks):
@@ -1755,11 +1784,15 @@ class MakhosOverlayService : AccessibilityService() {
         ) return
         // Detect new match / rematch during Opponent's Turn 1 so ucinewgame clears TT in background
         val curPieceCount = countPieces(board)
+        val openingLayout = isOpeningLayout(board)
         if (isNewMatchBoard(board, curPieceCount)) {
             resetForNewMatch(curPieceCount)
         }
-        if (curPieceCount >= 14) {
+        if (curPieceCount >= 14 || openingLayout) {
             seenStartOfGame = true
+        }
+        if (curPieceCount >= 15 && openingLayout) {
+            clearKingTrackersForOpening()
         }
         prevPieceCount = curPieceCount
         if (sides.consumeChanged()) {
@@ -1768,10 +1801,15 @@ class MakhosOverlayService : AccessibilityService() {
             illegalTransKey = null
             illegalTransSinceUptimeMs = 0L
         }
+        val baseline = lastBaselineBoard
         val prevMyBefore = prevMyCoords?.size
         val prevOppBefore = prevOppCoords?.size
         applyOpponentKingTracking(board, prevMyBefore)
         applyMyKingTracking(board, prevOppBefore)
+        if (baseline != null) {
+            val reconcilePlies = if (lastBaselineWasPlayerTurn) 1 else 2
+            reconcileFakeKingsByRules(baseline, lastBaselineWasPlayerTurn, board, reconcilePlies)
+        }
         sides.learnKings(myKingCoords, oppKingCoords)
         // Stable opponent-turn board = trusted baseline for the next legal-transition check
         lastBaselineBoard = Array(8) { board[it].copyOf() }
@@ -1794,20 +1832,147 @@ class MakhosOverlayService : AccessibilityService() {
             }
         })
     }
+
+    private fun clearKingTrackersForOpening() {
+        oppKingCoords.clear()
+        oppProvenKingCoords.clear()
+        oppKingVotes.clear()
+        oppKingVoteStreak.clear()
+        oppKingNonVisualStreak.clear()
+        oppKingMissingStreak.clear()
+        myKingCoords.clear()
+        myProvenKingCoords.clear()
+        myKingVotes.clear()
+        myKingVoteStreak.clear()
+        myKingNonVisualStreak.clear()
+        myKingMissingStreak.clear()
+    }
+
+    private fun isArrowMaskedCell(key: Int): Boolean {
+        val arrowVisible = lastDrawnKey != null || SystemClock.uptimeMillis() < arrowGhostUntilMs
+        return arrowVisible && (activeArrowRoles[key] ?: 0) != 0
+    }
+
+    private fun boardsEqualGrid(a: Array<IntArray>, b: Array<IntArray>): Boolean {
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 == 1 && a[r][c] != b[r][c]) return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Auto-Demote Fake Kings: if [prev] -> [next] is illegal under Thai Checkers rules (for instance
+     * a supposed King stopped mid-board where a real King would have had a mandatory capture or
+     * continuation jump), tests whether demoting a tracked King on [prev] (and its matching square on
+     * [next]) restores a legal transition.
+     */
+    private fun findDemotableFakeKings(
+        prev: Array<IntArray>,
+        prevTurn: Boolean,
+        next: Array<IntArray>,
+        maxPlies: Int
+    ): Pair<Set<Int>, Set<Int>>? {
+        if (boardsEqualGrid(prev, next)) return null
+        if (FreedUciEngine.isLegalTransition(prev, prevTurn, next, maxPlies)) return null
+        val kingCode = if (prevTurn) MakhosEngine.P_KING else MakhosEngine.O_KING
+        val manCode = if (prevTurn) MakhosEngine.P_MAN else MakhosEngine.O_MAN
+        val promoRow = if (prevTurn) 0 else 7
+
+        val prevKings = ArrayList<Int>(4)
+        val newNextKings = ArrayList<Int>(4)
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                val k = r * 8 + c
+                if (prev[r][c] == kingCode) prevKings.add(k)
+                if (next[r][c] == kingCode && prev[r][c] != kingCode && r != promoRow) {
+                    newNextKings.add(k)
+                }
+            }
+        }
+        if (prevKings.isEmpty()) return null
+
+        for (k in prevKings) {
+            val prevTry = Array(8) { prev[it].copyOf() }
+            prevTry[k / 8][k % 8] = manCode
+
+            if (next[k / 8][k % 8] == kingCode) {
+                val nextTry = Array(8) { next[it].copyOf() }
+                nextTry[k / 8][k % 8] = manCode
+                if (FreedUciEngine.isLegalTransition(prevTry, prevTurn, nextTry, maxPlies)) {
+                    return setOf(k) to setOf(k)
+                }
+            } else {
+                for (nk in newNextKings) {
+                    val nextTry = Array(8) { next[it].copyOf() }
+                    nextTry[nk / 8][nk % 8] = manCode
+                    if (FreedUciEngine.isLegalTransition(prevTry, prevTurn, nextTry, maxPlies)) {
+                        return setOf(k) to setOf(nk)
+                    }
+                }
+                if (FreedUciEngine.isLegalTransition(prevTry, prevTurn, next, maxPlies)) {
+                    return setOf(k) to emptySet()
+                }
+            }
+        }
+        return null
+    }
+
+    private fun reconcileFakeKingsByRules(
+        prev: Array<IntArray>,
+        prevTurn: Boolean,
+        board: Array<IntArray>,
+        maxPlies: Int
+    ) {
+        val demote = findDemotableFakeKings(prev, prevTurn, board, maxPlies) ?: return
+        val (prevDrop, nextDrop) = demote
+        val allDrop = HashSet<Int>(prevDrop.size + nextDrop.size)
+        allDrop.addAll(prevDrop)
+        allDrop.addAll(nextDrop)
+        if (prevTurn) {
+            myKingCoords.removeAll(allDrop)
+            myProvenKingCoords.removeAll(allDrop)
+            for (k in allDrop) {
+                myKingVotes.remove(k)
+                myKingVoteStreak.remove(k)
+                myKingNonVisualStreak.remove(k)
+            }
+            for (k in nextDrop) {
+                if (board[k / 8][k % 8] == MakhosEngine.P_KING) {
+                    board[k / 8][k % 8] = MakhosEngine.P_MAN
+                }
+            }
+        } else {
+            oppKingCoords.removeAll(allDrop)
+            oppProvenKingCoords.removeAll(allDrop)
+            for (k in allDrop) {
+                oppKingVotes.remove(k)
+                oppKingVoteStreak.remove(k)
+                oppKingNonVisualStreak.remove(k)
+            }
+            for (k in nextDrop) {
+                if (board[k / 8][k % 8] == MakhosEngine.O_KING) {
+                    board[k / 8][k % 8] = MakhosEngine.O_MAN
+                }
+            }
+        }
+    }
+
     /**
      * Non-mutating twin of the King trackers: returns the board as it would look after tracking,
      * so the legal-transition filter can judge a frame without polluting tracker state.
      */
     private fun previewKingTrackedBoard(rawBoard: Array<IntArray>): Array<IntArray> {
         val out = Array(8) { rawBoard[it].copyOf() }
-        val totalNow = countPieces(rawBoard)
         val myNow = countMyPieces(rawBoard)
         val oppNow = countOppPieces(rawBoard)
 
         val curOpp = HashSet<Int>()
-        val votedOpp = HashSet<Int>()
+        val visualOpp = HashSet<Int>()
         val curMine = HashSet<Int>()
-        val votedMine = HashSet<Int>()
+        val visualMine = HashSet<Int>()
         for (r in 0..7) {
             for (c in 0..7) {
                 if ((r + c) % 2 != 1) continue
@@ -1816,35 +1981,51 @@ class MakhosOverlayService : AccessibilityService() {
                     MakhosEngine.O_MAN -> curOpp.add(key)
                     MakhosEngine.O_KING -> {
                         curOpp.add(key)
-                        if (!seenStartOfGame || totalNow <= 8 || (totalNow < 14 && r > 1)) votedOpp.add(key)
+                        if (!seenStartOfGame) visualOpp.add(key)
                     }
                     MakhosEngine.P_MAN -> curMine.add(key)
                     MakhosEngine.P_KING -> {
                         curMine.add(key)
-                        if (!seenStartOfGame || totalNow <= 8 || (totalNow < 14 && r < 6)) votedMine.add(key)
+                        if (!seenStartOfGame) visualMine.add(key)
                     }
                 }
             }
         }
 
         val oppKings = HashSet(oppKingCoords)
+        val oppProven = HashSet(oppProvenKingCoords)
         val oppMissing = HashMap(oppKingMissingStreak)
         val prevOppSize = prevOppCoords?.size
         val prevMineSize = prevMyCoords?.size
         updateKings(
-            curOpp, prevOppCoords, oppKings, oppMissing, 1, 7,
-            prevMineSize == null || myNow < prevMineSize
+            curOpp, prevOppCoords, oppKings, oppProven, oppMissing, 1, 7,
+            prevMineSize == null || myNow < prevMineSize,
+            allowTrajectoryPromotion = !seenStartOfGame
         )
-        if (!seenStartOfGame && prevOppCoords == null) oppKings.addAll(votedOpp)
+        if (seenStartOfGame) {
+            oppKings.retainAll(oppProven)
+        } else {
+            for (k in visualOpp) {
+                if ((oppKingVoteStreak[k] ?: 0) + 1 >= 3) oppKings.add(k)
+            }
+        }
         for (k in curOpp) out[k / 8][k % 8] = if (oppKings.contains(k)) MakhosEngine.O_KING else MakhosEngine.O_MAN
 
         val myKings = HashSet(myKingCoords)
+        val myProven = HashSet(myProvenKingCoords)
         val myMissing = HashMap(myKingMissingStreak)
         updateKings(
-            curMine, prevMyCoords, myKings, myMissing, -1, 0,
-            prevOppSize == null || oppNow < prevOppSize
+            curMine, prevMyCoords, myKings, myProven, myMissing, -1, 0,
+            prevOppSize == null || oppNow < prevOppSize,
+            allowTrajectoryPromotion = !seenStartOfGame
         )
-        if (!seenStartOfGame && prevMyCoords == null) myKings.addAll(votedMine)
+        if (seenStartOfGame) {
+            myKings.retainAll(myProven)
+        } else {
+            for (k in visualMine) {
+                if ((myKingVoteStreak[k] ?: 0) + 1 >= 3) myKings.add(k)
+            }
+        }
         for (k in curMine) out[k / 8][k % 8] = if (myKings.contains(k)) MakhosEngine.P_KING else MakhosEngine.P_MAN
         return out
     }
@@ -1853,10 +2034,12 @@ class MakhosOverlayService : AccessibilityService() {
         cur: Set<Int>,
         prev: Set<Int>?,
         kings: MutableSet<Int>,
+        provenKings: MutableSet<Int>,
         missing: HashMap<Int, Long>,
         forward: Int,
         promoRow: Int,
-        enemyCaptured: Boolean
+        enemyCaptured: Boolean,
+        allowTrajectoryPromotion: Boolean = !seenStartOfGame
     ): Set<Int> {
         val now = SystemClock.uptimeMillis()
         val missWindow = if (isBettingMode() && ScreenCaptureService.isRunning) 1500L else 5000L
@@ -1882,35 +2065,56 @@ class MakhosOverlayService : AccessibilityService() {
                         val jump = rows >= 2 && rows % 2 == 0 && cols <= rows && (rows + cols) % 4 == 0
                         if (quiet || jump) manCanReach = true
                     }
-                    val isKing = if (movers.size == 1) {
+                    val wasProven: Boolean
+                    val isKing: Boolean
+                    if (movers.size == 1) {
                         val from = movers[0]
                         val dr = toR - from / 8
                         val dc = toC - from % 8
                         val ad = abs(dr)
                         val diag = ad == abs(dc)
                         val movedBackward = dr * forward < 0 && diag
-                        // Odd diagonal >= 3 is impossible for a Man even with captures; even >= 2 requires no capture
-                        val longKingSlide = diag && ((ad >= 3 && ad % 2 == 1) || (!enemyCaptured && ad >= 2))
-                        kings.contains(from) || movedBackward || longKingSlide
+                        // Never promote a Man jumping ad == 2 even when enemyCaptured lags a frame; require ad >= 3
+                        val longKingSlide = diag && ((ad >= 3 && ad % 2 == 1) || (!enemyCaptured && ad >= 3))
+                        wasProven = provenKings.contains(from)
+                        isKing = if (allowTrajectoryPromotion) {
+                            kings.contains(from) || movedBackward || longKingSlide
+                        } else {
+                            wasProven || kings.contains(from)
+                        }
                     } else {
-                        !manCanReach && movers.any {
+                        wasProven = !manCanReach && movers.any {
+                            provenKings.contains(it) && (enemyCaptured || abs(toR - it / 8) == abs(toC - it % 8))
+                        }
+                        isKing = !manCanReach && movers.any {
                             kings.contains(it) && (enemyCaptured || abs(toR - it / 8) == abs(toC - it % 8))
                         }
                     }
+                    val removedSet = removed.toSet()
                     kings.remove(to)
+                    provenKings.remove(to)
                     if (isKing) kings.add(to)
-                    kings.removeAll(removed.toSet())
+                    if (wasProven || toR == promoRow) provenKings.add(to)
+                    kings.removeAll(removedSet)
+                    provenKings.removeAll(removedSet)
                     for (k in removed) missing.remove(k)
                 } else if (removed.any { now - (missing[it] ?: now) < missWindow }) {
                     nextBase = prev
                 } else {
-                    kings.removeAll(removed.toSet())
+                    val removedSet = removed.toSet()
+                    kings.removeAll(removedSet)
+                    provenKings.removeAll(removedSet)
                     for (k in removed) missing.remove(k)
                 }
             }
         }
+        // Promotion row is strictly screen row (0 for MINE moving up, 7 for OPP moving down),
+        // never confused with flipped printed labels (1..4 at bottom when playing Silver).
         for (k in cur) {
-            if (k / 8 == promoRow) kings.add(k)
+            if (k / 8 == promoRow) {
+                kings.add(k)
+                provenKings.add(k)
+            }
         }
         return nextBase
     }
@@ -1918,13 +2122,22 @@ class MakhosOverlayService : AccessibilityService() {
     /** Sides were labelled the wrong way round: move each King set to its real owner. */
     private fun swapKingTracking() {
         val wasMine = HashSet(myKingCoords)
+        val wasMineProven = HashSet(myProvenKingCoords)
         // Drop entries the wrong labelling "promoted" merely for standing on their own home row
         myKingCoords.clear()
         myKingCoords.addAll(oppKingCoords.filter { it / 8 != 7 })
         oppKingCoords.clear()
         oppKingCoords.addAll(wasMine.filter { it / 8 != 0 })
+        myProvenKingCoords.clear()
+        myProvenKingCoords.addAll(oppProvenKingCoords.filter { it / 8 != 7 })
+        oppProvenKingCoords.clear()
+        oppProvenKingCoords.addAll(wasMineProven.filter { it / 8 != 0 })
         myKingVotes.clear()
         oppKingVotes.clear()
+        myKingVoteStreak.clear()
+        oppKingVoteStreak.clear()
+        myKingNonVisualStreak.clear()
+        oppKingNonVisualStreak.clear()
         myKingMissingStreak.clear()
         oppKingMissingStreak.clear()
         prevMyCoords = null
@@ -1933,8 +2146,7 @@ class MakhosOverlayService : AccessibilityService() {
 
     private fun applyOpponentKingTracking(board: Array<IntArray>, prevMyCount: Int? = prevMyCoords?.size) {
         val cur = HashSet<Int>()
-        val voted = HashSet<Int>()
-        val totalNow = countPieces(board)
+        val visualKings = HashSet<Int>()
         var myNow = 0
         for (r in 0..7) {
             for (c in 0..7) {
@@ -1944,26 +2156,50 @@ class MakhosOverlayService : AccessibilityService() {
                 if (p == MakhosEngine.O_MAN || p == MakhosEngine.O_KING) {
                     val key = r * 8 + c
                     cur.add(key)
-                    if (p == MakhosEngine.O_KING && (!seenStartOfGame || totalNow <= 8 || (totalNow < 14 && r > 1))) {
-                        voted.add(key)
-                        if (key !in oppKingVotes) oppKingVotes[key] = SystemClock.uptimeMillis()
+                    if (!seenStartOfGame && p == MakhosEngine.O_KING) {
+                        visualKings.add(key)
                     }
                 }
             }
         }
-        oppKingVotes.keys.retainAll(voted)
         val myCaptured = prevMyCount == null || myNow < prevMyCount
-        val coldSeed = !seenStartOfGame && prevOppCoords == null
-        prevOppCoords = updateKings(cur, prevOppCoords, oppKingCoords, oppKingMissingStreak, 1, 7, myCaptured)
-        if (coldSeed) oppKingCoords.addAll(voted)
-        val nowVote = SystemClock.uptimeMillis()
-        val voteWindow = when {
-            isBettingMode() && ScreenCaptureService.isRunning -> if (seenStartOfGame) 1200L else 300L
-            seenStartOfGame -> 3500L
-            else -> 2000L
-        }
-        for (k in voted) {
-            if (oppKingVotes[k]?.let { nowVote - it >= voteWindow } == true) oppKingCoords.add(k)
+        prevOppCoords = updateKings(
+            cur, prevOppCoords, oppKingCoords, oppProvenKingCoords, oppKingMissingStreak,
+            1, 7, myCaptured, allowTrajectoryPromotion = !seenStartOfGame
+        )
+        if (seenStartOfGame) {
+            // Rule-First: never promote mid-board pieces visually when tracked from start of game
+            oppKingVotes.clear()
+            oppKingVoteStreak.clear()
+            oppKingNonVisualStreak.clear()
+            oppKingCoords.retainAll(oppProvenKingCoords)
+        } else {
+            // True cold-start only: require >= 3 consecutive frames before visual promotion (no 1-frame coldSeed)
+            val nowVote = SystemClock.uptimeMillis()
+            oppKingVotes.keys.retainAll(visualKings)
+            oppKingVoteStreak.keys.retainAll(cur)
+            oppKingNonVisualStreak.keys.retainAll(cur)
+            for (k in cur) {
+                if (k in visualKings) {
+                    if (k !in oppKingVotes) oppKingVotes[k] = nowVote
+                    val st = (oppKingVoteStreak[k] ?: 0) + 1
+                    oppKingVoteStreak[k] = st
+                    oppKingNonVisualStreak.remove(k)
+                    if (st >= 3) oppKingCoords.add(k)
+                } else {
+                    oppKingVoteStreak.remove(k)
+                    if (k in oppKingCoords && k !in oppProvenKingCoords && k / 8 != 7 && !isArrowMaskedCell(k)) {
+                        val miss = (oppKingNonVisualStreak[k] ?: 0) + 1
+                        oppKingNonVisualStreak[k] = miss
+                        if (miss >= 4) {
+                            oppKingCoords.remove(k)
+                            oppKingNonVisualStreak.remove(k)
+                        }
+                    } else {
+                        oppKingNonVisualStreak.remove(k)
+                    }
+                }
+            }
         }
         for (k in cur) {
             board[k / 8][k % 8] = if (oppKingCoords.contains(k)) MakhosEngine.O_KING else MakhosEngine.O_MAN
@@ -1972,8 +2208,7 @@ class MakhosOverlayService : AccessibilityService() {
 
     private fun applyMyKingTracking(board: Array<IntArray>, prevOppCount: Int? = prevOppCoords?.size) {
         val cur = HashSet<Int>()
-        val voted = HashSet<Int>()
-        val totalNow = countPieces(board)
+        val visualKings = HashSet<Int>()
         var oppNow = 0
         for (r in 0..7) {
             for (c in 0..7) {
@@ -1983,26 +2218,50 @@ class MakhosOverlayService : AccessibilityService() {
                 if (p == MakhosEngine.P_MAN || p == MakhosEngine.P_KING) {
                     val key = r * 8 + c
                     cur.add(key)
-                    if (p == MakhosEngine.P_KING && (!seenStartOfGame || totalNow <= 8 || (totalNow < 14 && r < 6))) {
-                        voted.add(key)
-                        if (key !in myKingVotes) myKingVotes[key] = SystemClock.uptimeMillis()
+                    if (!seenStartOfGame && p == MakhosEngine.P_KING) {
+                        visualKings.add(key)
                     }
                 }
             }
         }
-        myKingVotes.keys.retainAll(voted)
         val oppCaptured = prevOppCount == null || oppNow < prevOppCount
-        val coldSeed = !seenStartOfGame && prevMyCoords == null
-        prevMyCoords = updateKings(cur, prevMyCoords, myKingCoords, myKingMissingStreak, -1, 0, oppCaptured)
-        if (coldSeed) myKingCoords.addAll(voted)
-        val nowVote = SystemClock.uptimeMillis()
-        val voteWindow = when {
-            isBettingMode() && ScreenCaptureService.isRunning -> if (seenStartOfGame) 1200L else 300L
-            seenStartOfGame -> 3500L
-            else -> 2000L
-        }
-        for (k in voted) {
-            if (myKingVotes[k]?.let { nowVote - it >= voteWindow } == true) myKingCoords.add(k)
+        prevMyCoords = updateKings(
+            cur, prevMyCoords, myKingCoords, myProvenKingCoords, myKingMissingStreak,
+            -1, 0, oppCaptured, allowTrajectoryPromotion = !seenStartOfGame
+        )
+        if (seenStartOfGame) {
+            // Rule-First: never promote mid-board pieces visually when tracked from start of game
+            myKingVotes.clear()
+            myKingVoteStreak.clear()
+            myKingNonVisualStreak.clear()
+            myKingCoords.retainAll(myProvenKingCoords)
+        } else {
+            // True cold-start only: require >= 3 consecutive frames before visual promotion (no 1-frame coldSeed)
+            val nowVote = SystemClock.uptimeMillis()
+            myKingVotes.keys.retainAll(visualKings)
+            myKingVoteStreak.keys.retainAll(cur)
+            myKingNonVisualStreak.keys.retainAll(cur)
+            for (k in cur) {
+                if (k in visualKings) {
+                    if (k !in myKingVotes) myKingVotes[k] = nowVote
+                    val st = (myKingVoteStreak[k] ?: 0) + 1
+                    myKingVoteStreak[k] = st
+                    myKingNonVisualStreak.remove(k)
+                    if (st >= 3) myKingCoords.add(k)
+                } else {
+                    myKingVoteStreak.remove(k)
+                    if (k in myKingCoords && k !in myProvenKingCoords && k / 8 != 0 && !isArrowMaskedCell(k)) {
+                        val miss = (myKingNonVisualStreak[k] ?: 0) + 1
+                        myKingNonVisualStreak[k] = miss
+                        if (miss >= 4) {
+                            myKingCoords.remove(k)
+                            myKingNonVisualStreak.remove(k)
+                        }
+                    } else {
+                        myKingNonVisualStreak.remove(k)
+                    }
+                }
+            }
         }
         for (k in cur) {
             board[k / 8][k % 8] = if (myKingCoords.contains(k)) MakhosEngine.P_KING else MakhosEngine.P_MAN
@@ -3009,9 +3268,9 @@ class MakhosOverlayService : AccessibilityService() {
 
         // Previous-move ring (orange circle on an empty square): perfectly flat interior, no cap texture
         // and no white/teal highlights. Real caps always carry shading, a logo or a white rim.
-        if (centerLumStd < 8.5 && whitePct < 2.0f && tealPct < 2.0f) return MakhosEngine.EMPTY
+        if (centerLumStd < 8.5 && whitePct < 2.0f && tealPct < 2.0f && orangePct < 82.0f) return MakhosEngine.EMPTY
         // Reject hollow previous-move ring (flat yellow/wood interior, no piece logo)
-        if (centerLumStd < 11.0 && whitePct < 2.0f && tealPct < 2.0f && !known()) return MakhosEngine.EMPTY
+        if (centerLumStd < 11.0 && whitePct < 2.0f && tealPct < 2.0f && orangePct < 82.0f && !known()) return MakhosEngine.EMPTY
 
         // 2) 8x8 RGB Template Matching
         val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH, arrowRole, bg)
@@ -3034,25 +3293,27 @@ class MakhosOverlayService : AccessibilityService() {
         // White piece detection immune to <10s red low-time warning flash via NCC template matching
         val isDefaultWhite = (whitePct >= 3.5f && (tealPct < 2.0f || orangePct < 4.0f) && centerSatAvg < 28.0) ||
             (maxW >= 0.72f && maxW > maxO + 0.03f && (tealPct < 2.0f || orangePct < 4.0f))
-        val isOrangeKing = sOK >= 0.72f && sOK > sOM + 0.14f
+        val isOrangeKing = sOK >= 0.72f && sOK > sOM + 0.10f
         val isWhiteKing = sWK >= 0.72f && sWK > sWM + 0.14f
+        val provenSingleMan = (sOM >= 0.70f && sOM >= sOK - 0.02f) ||
+            (sWM >= 0.70f && sWM >= sWK + 0.12f)
 
         // คืนแค่ "มีหมาก + ลายเหมือนฮอสไหม" ส่วนฝั่งตัดสินใน PieceSideClassifier
         val templateKing = if (isDefaultOrange && !isDefaultWhite) isOrangeKing else isWhiteKing
-        // Skin-independent geometry: a King is two stacked caps, the top one shifted up-left
-        val kingHint = detectVisualKing(bmp, cellX, cellY, cellW, cellH) || templateKing
+        // Skin-independent geometry: a King is two stacked caps; never override a proven single-cap template match
+        val kingHint = templateKing || (!provenSingleMan && detectVisualKing(bmp, cellX, cellY, cellW, cellH))
         return if (kingHint) MakhosEngine.O_KING else MakhosEngine.O_MAN
     }
 
     /**
      * Skin-independent King ("ฮอส") detector calibrated on real screenshots.
-     * A Man is a single round cap: its brightness profile mirrors around the cell centre (axis ~0.49-0.52).
+     * A Man is a single round cap: its brightness profile mirrors around the cell centre (axis ~0.48-0.51).
      * A King is two caps stacked with the upper one shifted up-left, so the best mirror axis moves to the
-     * right (>= 0.54) while the cap interior stays textured (the lower cap's curved shadow rim breaks symmetry).
+     * right while the cap interior stays textured (the lower cap's curved shadow rim breaks symmetry).
      * Arrow pixels are ignored; needs enough clean samples or it answers false.
      */
     private fun detectVisualKing(bmp: PixelFrame, cellX: Float, cellY: Float, cellW: Float, cellH: Float): Boolean {
-        // (a) the cap core must be textured (flat core = empty ring / plain disc)
+        // (a) the cap core must be textured (flat/single silver cap coreStd ~15.5-18.9 < 26.0)
         var n = 0
         var sum = 0.0
         var sumSq = 0.0
@@ -3077,9 +3338,9 @@ class MakhosOverlayService : AccessibilityService() {
         if (n < 40) return false
         val mean = sum / n
         val coreStd = sqrt(max(0.0, sumSq / n - mean * mean))
-        if (coreStd < 24.5) return false
+        if (coreStd < 26.0) return false
 
-        // (b) horizontal mirror-axis search over five luminance scan lines
+        // (b) horizontal mirror-axis search over five interior luminance scan lines
         val vs = floatArrayOf(0.38f, 0.44f, 0.50f, 0.56f, 0.62f)
         val prof = Array(vs.size) { DoubleArray(101) }
         for (vi in vs.indices) {
@@ -3100,7 +3361,7 @@ class MakhosOverlayService : AccessibilityService() {
                 for (d in 4..34) {
                     val ia = uc - d
                     val ib = uc + d
-                    if (ia < 0 || ib > 100) continue
+                    if (ia < 4 || ib > 96) continue
                     val a = row[ia]
                     val b = row[ib]
                     if (a < 0.0 || b < 0.0) continue
@@ -3108,7 +3369,7 @@ class MakhosOverlayService : AccessibilityService() {
                     cnt++
                 }
             }
-            return if (cnt >= 90) err / cnt else Double.MAX_VALUE
+            return if (cnt >= 85) err / cnt else Double.MAX_VALUE
         }
         var bestErr = Double.MAX_VALUE
         var bestUc = 0
@@ -3122,7 +3383,8 @@ class MakhosOverlayService : AccessibilityService() {
         if (bestErr >= 1e8) return false
         val err50 = mirrorErr(50)
         if (err50 >= 1e8) return false
-        return bestUc >= 54 && bestErr >= 12.5 && (err50 - bestErr) >= 3.0
+        val asym = err50 - bestErr
+        return bestErr >= 12.3 && ((bestUc >= 54 && asym >= 3.0) || (bestUc >= 52 && asym >= 5.5 && bestErr >= 12.7))
     }
 
     private fun attachOverlayNow() {
@@ -3144,6 +3406,9 @@ class MakhosOverlayService : AccessibilityService() {
                 if (Build.VERSION.SDK_INT >= 28) {
                     layoutInDisplayCutoutMode =
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                if (Build.VERSION.SDK_INT >= 30) {
+                    fitInsetsTypes = 0
                 }
             }
             view.setShowPill(showStatusPill)
@@ -3295,6 +3560,34 @@ class MakhosOverlayService : AccessibilityService() {
         }
 
         private val arrowPath = Path()
+        private val locOnScreen = IntArray(2)
+        private val screenTransform = FloatArray(4)
+
+        private fun resolveScreenTransform() {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            val realW: Int
+            val realH: Int
+            if (wm != null && Build.VERSION.SDK_INT >= 30) {
+                val bounds = wm.currentWindowMetrics.bounds
+                realW = bounds.width()
+                realH = bounds.height()
+            } else {
+                realW = width
+                realH = height
+            }
+            if (realW > 0 && realH > 0 && (width != realW || height != realH)) {
+                getLocationOnScreen(locOnScreen)
+                screenTransform[0] = realW.toFloat() / srcW.toFloat()
+                screenTransform[1] = realH.toFloat() / srcH.toFloat()
+                screenTransform[2] = locOnScreen[0].toFloat()
+                screenTransform[3] = locOnScreen[1].toFloat()
+            } else {
+                screenTransform[0] = width.toFloat() / srcW.toFloat()
+                screenTransform[1] = height.toFloat() / srcH.toFloat()
+                screenTransform[2] = 0f
+                screenTransform[3] = 0f
+            }
+        }
 
         fun setShowPill(show: Boolean) {
             showPill = show
@@ -3352,10 +3645,13 @@ class MakhosOverlayService : AccessibilityService() {
         private fun drawStatusPill(canvas: Canvas) {
             if (!showPill || statusText.isEmpty()) return
             val density = resources.displayMetrics.density
-            val sx = width.toFloat() / srcW.toFloat()
-            val sy = height.toFloat() / srcH.toFloat()
-            val bLeft = boardLeftPx * sx
-            val bTop = boardTopPx * sy
+            resolveScreenTransform()
+            val sx = screenTransform[0]
+            val sy = screenTransform[1]
+            val ox = screenTransform[2]
+            val oy = screenTransform[3]
+            val bLeft = boardLeftPx * sx - ox
+            val bTop = boardTopPx * sy - oy
             val pad = 8f * density
             val edge = 6f * density
             pillText.textSize = 12f * density
@@ -3396,33 +3692,36 @@ class MakhosOverlayService : AccessibilityService() {
             val pts = points ?: return
             if (pts.size < 4) return
 
-            val sx = width.toFloat() / srcW.toFloat()
-            val sy = height.toFloat() / srcH.toFloat()
+            resolveScreenTransform()
+            val sx = screenTransform[0]
+            val sy = screenTransform[1]
+            val ox = screenTransform[2]
+            val oy = screenTransform[3]
             val cell = cellSizePx * (sx + sy) * 0.5f
 
             // Electric Cyan (#00E5FF) for normal moves; Hot Magenta (#FF2E93) for multi-captures / 100% forced wins.
             // Both colors are 100% invisible to Green/Gold bracket detectors and Orange/White piece classifiers!
             val accentColor = if (isHighlight) Color.rgb(255, 46, 147) else Color.rgb(0, 229, 255)
             val strokeW = max(6f, cell * 0.12f)
-            val ringStrokeW = max(4.5f, cell * 0.085f)
-            val startRadius = cell * 0.46f
-            val endRadius = cell * 0.44f
+            val ringStrokeW = max(4f, cell * 0.072f)
+            val startRadius = cell * 0.38f
+            val endRadius = cell * 0.36f
 
             val count = pts.size / 2
-            val x0 = pts[0] * sx
-            val y0 = pts[1] * sy
-            val xLast = pts[(count - 1) * 2] * sx
-            val yLast = pts[(count - 1) * 2 + 1] * sy
+            val x0 = pts[0] * sx - ox
+            val y0 = pts[1] * sy - oy
+            val xLast = pts[(count - 1) * 2] * sx - ox
+            val yLast = pts[(count - 1) * 2 + 1] * sy - oy
 
-            // 1) Hollow start ring (sits outside inner 56% core for 0% vision overlap)
-            haloPaint.strokeWidth = ringStrokeW + 3.5f
+            // 1) Hollow start ring (strictly inside square borders, outside inner cap core)
+            haloPaint.strokeWidth = ringStrokeW + 3f
             canvas.drawCircle(x0, y0, startRadius, haloPaint)
             linePaint.color = accentColor
             linePaint.strokeWidth = ringStrokeW
             canvas.drawCircle(x0, y0, startRadius, linePaint)
 
             // 2) Hollow destination ring
-            haloPaint.strokeWidth = ringStrokeW + 3f
+            haloPaint.strokeWidth = ringStrokeW + 2.5f
             canvas.drawCircle(xLast, yLast, endRadius, haloPaint)
             linePaint.strokeWidth = ringStrokeW * 0.85f
             canvas.drawCircle(xLast, yLast, endRadius, linePaint)
@@ -3431,10 +3730,10 @@ class MakhosOverlayService : AccessibilityService() {
             val headLen = max(18f, cell * 0.36f)
             val headHalfAngle = 0.48
             for (i in 0 until count - 1) {
-                val ax = pts[i * 2] * sx
-                val ay = pts[i * 2 + 1] * sy
-                val bx = pts[(i + 1) * 2] * sx
-                val by = pts[(i + 1) * 2 + 1] * sy
+                val ax = pts[i * 2] * sx - ox
+                val ay = pts[i * 2 + 1] * sy - oy
+                val bx = pts[(i + 1) * 2] * sx - ox
+                val by = pts[(i + 1) * 2 + 1] * sy - oy
                 val dx = bx - ax
                 val dy = by - ay
                 val dist = sqrt((dx * dx + dy * dy).toDouble()).toFloat()
