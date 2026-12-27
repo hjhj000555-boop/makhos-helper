@@ -132,7 +132,7 @@ object MakhosEngine {
     }
 
     // Thai Checkers rule: captured pieces are removed immediately during a multi-jump
-    // (matches Freed V2 movegen_ref.c), so a king may pass through or land on vacated squares.
+    // (matches Freed V3 movegen_ref.c), so a king may pass through or land on vacated squares.
     private fun jumps(
         ply: Int, from: Int, s: Int, king: Boolean,
         opp: Int, occ: Int, cap: Int, len: Int

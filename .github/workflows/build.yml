@@ -23,7 +23,7 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Clone Freed, patch TB5 support, and build arm64-v8a NNUE binary
+      - name: Clone Freed V3.0.0, patch TB5 support, and build arm64-v8a NNUE binary
         run: |
           set -e
           NDK="${ANDROID_NDK_LATEST_HOME:-}"
@@ -40,79 +40,71 @@ jobs:
           CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
 
           git clone https://github.com/1112eee2/Freed.git /tmp/Freed
-          git -C /tmp/Freed checkout 18fafda2ee2851943fbedad6d0bf95fd5d42d391
           cd /tmp/Freed
 
+          # The Clockless tablebase generator only exists in the V2-era tree; build it from there first.
+          git checkout -q 18fafda2ee2851943fbedad6d0bf95fd5d42d391
+          sed -i 's/__cpuidex(registers, 7, 0);/registers[1] = __builtin_cpu_supports("bmi2") ? (1 << 8) : 0;/' native/makhos_tb4.c
+          gcc -O3 -std=c17 -D_GNU_SOURCE -fopenmp -Inative \
+            native/makhos_tb_clockless.c -o /tmp/makhos_tb_clockless -lm -lpthread
+
+          # Engine = Freed V3.0.0 (MKNNUE9, Lazy-SMP V3, SpeedPack V4)
+          git reset -q --hard
+          git checkout -q d0edad79bdbcef0e872e2f192b0fe05974638033
+
           # Enable Clockless TB2-TB5 (max_pieces=5) in freed_uci.c; probe TB5 in endgame (<=7 pieces)
-          # and RAM-resident TB2-TB4 in midgame (>=8 pieces) to prevent 280MB flash mmap stalls on mobile
+          # and RAM-resident TB2-TB4 in midgame (>=8 pieces) to prevent flash mmap stalls on mobile
           sed -i 's/tbc_open(s->clockless_tb_dir, 6U,/tbc_open(s->clockless_tb_dir, 5U,/g' native/freed_uci.c
           sed -i 's/uint32_t max_pieces = tb_set != NULL ? 6U : 0U;/uint32_t max_pieces = tb_set != NULL ? (freed_piece_count(s->state) <= 7 ? 5U : 4U) : 0U;/g' native/freed_uci.c
           grep -q 'tbc_open(s->clockless_tb_dir, 5U,' native/freed_uci.c
           grep -q 'freed_piece_count(s->state) <= 7 ? 5U : 4U' native/freed_uci.c
 
+          # Flags mirror the upstream Makefile ARM64 path (no legacy V2 feature macros: freed_config.h rejects them).
           mkdir -p /tmp/freed_objs
-          COMMON="-O3 -std=c17 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -Inative -fPIE \
-            -DMAKHOS_SHARED_TT=1 -DMAKHOS_LOCKLESS_TT=1 -DMAKHOS_TT_CLUSTER16=1 \
-            -DMAKHOS_NATIVE_LAZY_SMP=1 -DMAKHOS_NATIVE_LAZY_SMP_SKIP_DEPTH=1 \
-            -DMAKHOS_PERSISTENT_SMP_POOL=1 \
-            -DMAKHOS_STRICT_SEARCH_POSITION_KEY=1 \
-            -DMAKHOS_SEARCH_TB_DRAW=1 -DMAKHOS_SEARCH_TB_WDL=1 \
-            -DMAKHOS_SEARCH_TB_CLOCKLESS=1 -DMAKHOS_NULL_EVAL_GUARD=1 \
-            -DMAKHOS_LMR_LOG=1 -DMAKHOS_HISTORY_GRAVITY=1 \
-            -DMAKHOS_HISTORY_MALUS=1 -DMAKHOS_SINGULAR=1 \
-            -DMAKHOS_NULL_VERIFY=1 -DMAKHOS_TT_CLOCKLESS_KEY=1 \
-            -DMAKHOS_TUNABLE=1 -DMAKHOS_SMART_TIME=1 -DMAKHOS_SMART_TIME_V2=1 \
-            -DMAKHOS_SMP_FRONTIER_VOTE=1 -DMAKHOS_NMP_TAINT_VERIFY=1 \
-            -DMAKHOS_NMP_TAINT_SMP_ONLY=1 -DMAKHOS_QSEARCH_CAPTURE_ONLY=1 \
-            -DMAKHOS_FAST_QUIET_MOBILITY=1 \
-            -DMAKHOS_QSEARCH_FAST_MAN_CAPTURE_GEOMETRY=1 \
-            -DMAKHOS_QSEARCH_FAST_KING_CAPTURE_GEOMETRY=1 \
-            -DMAKHOS_QSEARCH_FAST_CAPTURE_EXISTS=1 \
-            -DMAKHOS_QSEARCH_FAST_CAPTURE_EXISTS_MAN_GEOMETRY=1 \
-            -DMAKHOS_FAST_SEARCH_MOVEGEN=1 -DMAKHOS_TT_PREFETCH=1 \
-            -DMAKHOS_SPEEDPACK_V3=1 -DMAKHOS_SPEEDPACK_V3B=1 \
-            -DMAKHOS_NNUE_SEARCH_CANDIDATE=1 -DMAKHOS_NNUE_FAST_AVX2=1 \
-            -DMAKHOS_NNUE_U2=1 -DMAKHOS_NNUE_U3=1 -DMAKHOS_NNUE_SPARSE_L1=1 \
-            -DMAKHOS_NNUE_BUCKETS=2 -DMAKHOS_NNUE_FEATURE_WIDTH=256 -DMAKHOS_NNUE_HIDDEN_WIDTH=32 \
-            -DMAKHOS_NNUE_ALLOW_NON_AVX2=1 -DMAKHOS_USE_PEXT=0"
+          BASE="-O3 -flto=thin -mllvm -align-all-functions=5 -std=c17 -fno-math-errno -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -Inative -fPIE"
+          TIER="-DMAKHOS_NNUE_SEARCH_CANDIDATE=1 -DMAKHOS_NNUE_ALLOW_NON_AVX2=1 -DMAKHOS_USE_PEXT=0"
 
-          "$CC" -march=armv8-a $COMMON \
+          "$CC" $BASE -march=armv8-a $TIER \
             -DMAKHOS_ISA_TIER=10 -DFREED_TIER_ID=10 -DFREED_TIER_NAME=arm64-neon \
             -DFREED_TIER_ENTRY=freed_tier_ops_arm64_neon \
             -c native/freed_tier_tu.c -o /tmp/freed_objs/tier_arm64-neon.o
 
-          "$CC" -march=armv8.2-a+dotprod $COMMON \
+          "$CC" $BASE -march=armv8.2-a+dotprod $TIER \
             -DMAKHOS_ISA_TIER=11 -DFREED_TIER_ID=11 -DFREED_TIER_NAME=arm64-dotprod \
             -DFREED_TIER_ENTRY=freed_tier_ops_arm64_dotprod \
             -c native/freed_tier_tu.c -o /tmp/freed_objs/tier_arm64-dotprod.o
 
-          HOST="-O3 -march=armv8-a -std=c17 -D_GNU_SOURCE -Inative -fPIE \
-            -DFREED_HAS_TIER_ARM64_NEON=1 -DFREED_HAS_TIER_ARM64_DOTPROD=1"
+          HOST="$BASE -march=armv8-a -DFREED_HAS_TIER_ARM64_NEON=1 -DFREED_HAS_TIER_ARM64_DOTPROD=1"
           for f in freed_inflate freed_book freed_uci freed_main; do
             "$CC" $HOST -c "native/${f}.c" -o "/tmp/freed_objs/${f}.o"
           done
 
           OUT="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$OUT"
-          "$CC" -fPIE -pie /tmp/freed_objs/*.o -o "$OUT/libfreed.so" -lm -ldl
+          "$CC" -O3 -flto=thin -fuse-ld=lld -fPIE -pie /tmp/freed_objs/*.o -o "$OUT/libfreed.so" -lm -ldl
 
-      - name: Generate verified Clockless TB2-TB5 & bundle Book + TB5 (AAPT2-safe .dat)
+          # Host (x86-64) smoke-build of the very same patched tree, used by the next step to prove
+          # that the NNUE model + book + TB5 load and that the engine returns a legal bestmove.
+          make standalone BUILD_DIR=/tmp/freed_host_build CC=clang -j"$(nproc)"
+          test -x /tmp/freed_host_build/freed
+
+      - name: Generate verified Clockless TB2-TB5 and bundle NNUE + Book + TB5 (AAPT2-safe .dat)
         run: |
           set -e
           mkdir -p app/src/main/assets /tmp/tb5
           rm -f app/src/main/assets/freed_tb4.dat app/src/main/assets/freed_tb5.dat
 
-          # 1) Official Freed V2 DOE Opening Book (saved as .dat so AAPT2 never strips .gz)
+          # 1) Pinned Freed V3 MKNNUE9 network (SHA-256 verified). Stored as .dat so AAPT2 never recompresses it.
+          curl -fL "https://github.com/1112eee2/Freed/releases/download/net-0d8f04a8/model.mknnue" \
+            -o app/src/main/assets/freed_nnue.dat
+          echo "0d8f04a83934935ffd2c852502a3f867eff7f6920a65a7d89ad209729568e024  app/src/main/assets/freed_nnue.dat" | sha256sum -c -
+
+          # 2) Official Freed DOE Opening Book (saved as .dat so AAPT2 never strips .gz)
           curl -fL "https://github.com/1112eee2/Freed/releases/download/v2.0.0/Freed-v2.0.0-doe-opening-book.mkbook.gz" \
             -o app/src/main/assets/freed_book.dat
           test -s app/src/main/assets/freed_book.dat
 
-          # 2) Build & verify exact Clockless Endgame Tablebases (2..5 pieces) directly from Freed V2 source
-          # Patch MSVC-only __cpuidex in makhos_tb4.c for Linux GCC portability
-          sed -i 's/__cpuidex(registers, 7, 0);/registers[1] = __builtin_cpu_supports("bmi2") ? (1 << 8) : 0;/' \
-            /tmp/Freed/native/makhos_tb4.c
-          gcc -O3 -std=c17 -D_GNU_SOURCE -fopenmp -I/tmp/Freed/native \
-            /tmp/Freed/native/makhos_tb_clockless.c -o /tmp/makhos_tb_clockless -lm -lpthread
+          # 3) Build & verify exact Clockless Endgame Tablebases (2..5 pieces)
           THREADS=$(nproc)
           /tmp/makhos_tb_clockless build /tmp/tb5 5 "$THREADS"
           /tmp/makhos_tb_clockless verify /tmp/tb5 2 5 "$THREADS"
@@ -132,6 +124,41 @@ jobs:
           PYEOF
           test -s app/src/main/assets/freed_tb5.dat
           ls -lh app/src/main/assets/ app/src/main/jniLibs/arm64-v8a/
+
+      - name: Smoke-test Freed V3 (NNUE + Book + TB5) on host build
+        run: |
+          set -e
+          cp app/src/main/assets/freed_book.dat /tmp/freed_book.mkbook.gz
+          NNUE="$GITHUB_WORKSPACE/app/src/main/assets/freed_nnue.dat"
+          {
+            echo "uci"
+            echo "setoption name Threads value 2"
+            echo "setoption name Hash value 64"
+            echo "setoption name Rules value invincible2"
+            echo "setoption name NnueFile value $NNUE"
+            echo "setoption name BookFile value /tmp/freed_book.mkbook.gz"
+            echo "setoption name OwnBook value true"
+            echo "setoption name ClocklessTbDir value /tmp/tb5"
+            echo "isready"
+            echo "position startpos"
+            echo "go movetime 250"
+            sleep 2
+            echo "setoption name OwnBook value false"
+            echo "position fen B:BM25,26,27,28,29,30,31,32:RM1,2,3,4,6,7,8,10"
+            echo "go depth 8"
+            sleep 3
+            echo "position fen B:BK10,15:RK28"
+            echo "go movetime 250"
+            sleep 2
+            echo "quit"
+          } | timeout 120 /tmp/freed_host_build/freed uci --skip-tb-verify > /tmp/smoke_out.txt 2>&1 || true
+          tail -50 /tmp/smoke_out.txt
+          grep -qi 'nnue loaded' /tmp/smoke_out.txt
+          grep -qi 'clockless TB.*ready' /tmp/smoke_out.txt
+          grep -q 'info string book hit' /tmp/smoke_out.txt
+          grep -q 'info string wdl WIN' /tmp/smoke_out.txt
+          grep -q '^bestmove ' /tmp/smoke_out.txt
+          if grep -q 'bestmove (none)' /tmp/smoke_out.txt; then echo "bestmove (none)"; exit 1; fi
 
       - name: Build Debug APK
         run: gradle assembleDebug -Dorg.gradle.jvmargs=-Xmx3g

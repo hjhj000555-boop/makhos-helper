@@ -37,6 +37,7 @@ class MainActivity : AppCompatActivity() {
         const val KEY_ACTIVE_GAME = "active_game"
         const val KEY_MAKHOS_MODE = "makhos_play_mode"
         const val KEY_THINK_SPEED = "makhos_think_speed"
+        const val KEY_SHOW_STATUS_PILL = "show_status_pill"
 
         const val MODE_FAST_WIN = "FAST_WIN"
         const val MODE_COMBO_TRAP = "COMBO_TRAP"
@@ -64,6 +65,8 @@ class MainActivity : AppCompatActivity() {
     private val modeChecks = LinkedHashMap<String, TextView>()
     private val speedCards = LinkedHashMap<String, LinearLayout>()
     private val speedChecks = LinkedHashMap<String, TextView>()
+    private var statusPillCard: LinearLayout? = null
+    private var statusPillCheck: TextView? = null
 
     private var showingMakhosPage = false
 
@@ -267,7 +270,7 @@ class MainActivity : AppCompatActivity() {
             iconBgHex = "#292214",
             iconColorHex = "#E5B84B",
             title = "หมากฮอสไทย (ราชันย์)",
-            subtitle = "Freed V2 AI • 3 สไตล์ + โหมดมหากษัตริย์เส้นบอกเรียลไทม์",
+            subtitle = "Freed V3 AI • 3 สไตล์ + โหมดมหากษัตริย์เส้นบอกเรียลไทม์",
             badgeText = "พร้อมใช้งาน",
             isReady = true
         ) {
@@ -502,7 +505,7 @@ class MainActivity : AppCompatActivity() {
             container,
             MODE_FAST_WIN,
             "⚡ ปิดเกมไวเด็ดขาด (โหมดปัจจุบัน)",
-            "โหมดที่เล่นอยู่ตอนนี้ • ใช้ Freed V2 ตรงๆ ปิดเกมเร็วและชัวร์ 100%"
+            "โหมดที่เล่นอยู่ตอนนี้ • ใช้ Freed V3 ตรงๆ ปิดเกมเร็วและชัวร์ 100%"
         )
         addModeOption(
             container,
@@ -537,7 +540,7 @@ class MainActivity : AppCompatActivity() {
             container,
             SPEED_BETTING,
             "🎯 โหมดมหากษัตริย์ (เรียลไทม์ • เส้นบอก • ไร้เสียง)",
-            "จับภาพ 30 FPS • วาดลูกศรนำทางทันทีไม่มีเสียง • กดผ่านเส้นได้ • Freed V2 เต็มพลัง 0.22–0.65 วิ"
+            "จับภาพ 30 FPS • วาดลูกศรนำทางทันทีไม่มีเสียง • กดผ่านเส้นได้ • Freed V3 Adaptive 0.20–0.90 วิ"
         )
         addSpeedOption(
             container,
@@ -549,8 +552,10 @@ class MainActivity : AppCompatActivity() {
             container,
             SPEED_MAX,
             "🧠 คิดเต็มพลัง (เสียงบอก • 0.55–1.85 วิ)",
-            "เหมาะกับเกมเวลายาว • Freed V2 คิดลึกสุดขีด + จับหมากพลาดแล้วปิดเกมโหด"
+            "เหมาะกับเกมเวลายาว • Freed V3 คิดลึกสุดขีด + จับหมากพลาดแล้วปิดเกมโหด"
         )
+
+        addStatusPillToggle(container)
 
         // Main Big Toggle Button
         toggleAssistantBtn = TextView(this).apply {
@@ -633,6 +638,58 @@ class MainActivity : AppCompatActivity() {
 
         modeCards[modeKey] = row
         modeChecks[modeKey] = checkTv
+        parent.addView(row)
+    }
+
+    private fun addStatusPillToggle(parent: LinearLayout) {
+        val prefs = getPrefs()
+        val checkTv = TextView(this).apply {
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E5B84B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginStart = dp(8) }
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        fun paint() {
+            val on = prefs.getBoolean(KEY_SHOW_STATUS_PILL, true)
+            checkTv.text = if (on) "✓" else ""
+            row.background = if (on) roundBg("#1D1A10", "#E5B84B", 14, 2) else roundBg("#15151E", "#262636", 14, 1)
+        }
+        row.setOnClickListener {
+            val now = !prefs.getBoolean(KEY_SHOW_STATUS_PILL, true)
+            prefs.edit().putBoolean(KEY_SHOW_STATUS_PILL, now).apply()
+            refreshUi()
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        col.addView(TextView(this).apply {
+            text = "📊 ป้ายสถานะเอนจินมุมกระดาน (Mini Status Pill)"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        col.addView(TextView(this).apply {
+            text = "แสดงผลสั้นๆ เช่น TB5 WIN | K:1v1, +2.4 | K:2v1, BOOK • กดทะลุได้ ไม่บังหมาก"
+            setTextColor(Color.parseColor("#9292A8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(3), 0, 0)
+        })
+        row.addView(col)
+        row.addView(checkTv)
+        statusPillCard = row
+        statusPillCheck = checkTv
+        paint()
         parent.addView(row)
     }
 
@@ -812,6 +869,15 @@ class MainActivity : AppCompatActivity() {
             }
             speedChecks[key]?.setTextColor(Color.parseColor(strokeHex))
             speedChecks[key]?.text = if (active) "✓" else ""
+        }
+
+        // Update Mini Status Pill Toggle
+        val pillOn = prefs.getBoolean(KEY_SHOW_STATUS_PILL, true)
+        statusPillCheck?.text = if (pillOn) "✓" else ""
+        statusPillCard?.background = if (pillOn) {
+            roundBg("#1D1A10", "#E5B84B", 14, 2)
+        } else {
+            roundBg("#15151E", "#262636", 14, 1)
         }
 
         // Update Toggle Button

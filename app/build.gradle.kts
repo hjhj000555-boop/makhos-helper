@@ -25,7 +25,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("gz", "bin", "nnue", "dat")
+        noCompress += listOf("gz", "bin", "nnue", "mknnue", "dat")
     }
 
     compileOptions {

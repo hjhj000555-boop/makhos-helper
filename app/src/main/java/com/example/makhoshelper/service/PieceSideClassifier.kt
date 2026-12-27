@@ -13,7 +13,9 @@ import kotlin.math.sqrt
  * ลำดับความน่าเชื่อถือ:
  *  1) หมากยังอยู่บ้าน >= 6 ตัวทั้งสองฝั่ง -> แถวล่าง = เรา (confirmed)
  *  2) เปิดกลางเกม: แบ่ง 2 กลุ่ม (2-medoids) แล้วติดป้ายด้วย
- *     กรอบเขียว > สกินของเราที่เคยจำ > ตำแหน่งบนล่าง (เฉพาะเมื่อห่างกันชัด)
+ *     กรอบเขียว > กรอบทอง+วงแหวนเจ้าของตา > หมากธรรมดาที่ยืนแถวสุดขอบ
+ *     > สีส้ม/ขาวตามสกินที่ตรวจพบ > สกินของเราที่เคยจำ (แยกตามฝั่งผู้เดินก่อน)
+ *     > ตำแหน่งบนล่าง (เฉพาะเมื่อห่างกันชัด)
  *  ถ้าไม่มีหลักฐานพอ จะคืน null แทนการเดา
  *
  * ทุกเมธอดต้องเรียกจาก thread เดียว (worker)
@@ -51,8 +53,11 @@ class PieceSideClassifier(
     private var confirmed = false
     private var flipped = false
 
-    private var saved: FloatArray? = null
+    private var savedFirst: FloatArray? = null
+    private var savedSecond: FloatArray? = null
+    private var savedLegacy: FloatArray? = null
     private var savedLoaded = false
+    private var lastOurOrange: Boolean? = null
 
     private var pendMask = -1L
     private var pendSince = 0L
@@ -104,6 +109,10 @@ class PieceSideClassifier(
     ): FloatArray {
         val hist = FloatArray(DIM)
         val hsv = FloatArray(3)
+        val px = IntArray(GRID * GRID)
+        val zone = IntArray(GRID * GRID)
+        var n = 0
+        var arrowPx = 0
         for (gy in 0 until GRID) {
             val v = 0.5f - RADIUS + 2f * RADIUS * (gy + 0.5f) / GRID
             for (gx in 0 until GRID) {
@@ -115,20 +124,29 @@ class PieceSideClassifier(
                 val x = (cellX + cellW * u).toInt().coerceIn(0, bmp.width - 1)
                 val y = (cellY + cellH * v).toInt().coerceIn(0, bmp.height - 1)
                 val p = bmp.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                if (skipArrow && isArrow(r, g, b)) continue
-                toHsv(r, g, b, hsv)
-                addBin(hist, if (d2 <= INNER * INNER) 0 else BINS, hsv)
+                px[n] = p
+                zone[n] = if (d2 <= INNER * INNER) 0 else BINS
+                if (isArrow(Color.red(p), Color.green(p), Color.blue(p))) arrowPx++
+                n++
             }
         }
+        // ลูกศรพาดผ่านเพียงบางส่วนของหมาก: ตัดพิกเซลลูกศรทิ้งเสมอเพื่อไม่ให้สีฟ้า/ชมพูปนเข้าฮิสโตแกรม
+        val dropArrow = skipArrow || (arrowPx > 0 && arrowPx * 2 < n)
+        for (i in 0 until n) {
+            val p = px[i]
+            val r = Color.red(p)
+            val g = Color.green(p)
+            val b = Color.blue(p)
+            if (dropArrow && isArrow(r, g, b)) continue
+            toHsv(r, g, b, hsv)
+            addBin(hist, zone[i], hsv)
+        }
         // sqrt ของสัดส่วน -> dot product คือ Bhattacharyya coefficient
-        for (zone in 0..1) {
-            val off = zone * BINS
+        for (z in 0..1) {
+            val off = z * BINS
             var sum = 0f
             for (i in 0 until BINS) sum += hist[off + i]
-            val minPx = if (zone == 0) 12f else 30f
+            val minPx = if (z == 0) 12f else 30f
             if (sum < minPx) {
                 for (i in 0 until BINS) hist[off + i] = 0f
                 continue
@@ -140,16 +158,29 @@ class PieceSideClassifier(
 
     fun looksKnown(f: FloatArray): Boolean {
         loadSaved()
-        return listOf(mine, opp, mineKing, oppKing, saved).any { it != null && dist(f, it) < KNOWN }
+        return listOf(mine, opp, mineKing, oppKing, savedFirst, savedSecond, savedLegacy).any { it != null && dist(f, it) < KNOWN }
     }
 
-    /** คืน array ขนาด 64 (MINE/OPP ที่ช่องมีหมาก) หรือ null ถ้ายังไม่มั่นใจ */
+    /**
+     * คืน array ขนาด 64 (MINE/OPP ที่ช่องมีหมาก) หรือ null ถ้ายังไม่มั่นใจ
+     *
+     * @param goldBrackets  ช่องที่มีกรอบทอง [ ] (หมากที่เพิ่งเดินจบ)
+     * @param ringOwner     เจ้าของตาปัจจุบันจากวงแหวนอวาตาร์ (MINE/OPP/0)
+     * @param visualKings   ช่องที่ตัวตรวจฮอสจากภาพบอกว่าเป็นฮอส (ไม่นับเป็นหมากธรรมดา)
+     * @param ourIsOrange   หมากของเราเป็นสีส้มหรือไม่ (null = ไม่ทราบ)
+     * @param colorVotes    +1 = ช่องนี้เป็นหมากสีส้ม, -1 = หมากสีขาว/เงิน, 0 = ไม่แน่ใจ
+     */
     fun resolve(
         occ: List<Int>,
         feats: Array<FloatArray?>,
         brackets: Set<Int>,
         masked: Set<Int>,
-        readOnly: Boolean = false
+        readOnly: Boolean = false,
+        goldBrackets: Set<Int> = emptySet(),
+        ringOwner: Int = 0,
+        visualKings: Set<Int> = emptySet(),
+        ourIsOrange: Boolean? = null,
+        colorVotes: IntArray? = null
     ): IntArray? {
         if (!readOnly) {
             val now = clock()
@@ -160,15 +191,17 @@ class PieceSideClassifier(
                 pendSince = now
             }
             val clean = occ.filter { it !in masked && feats[it] != null }
+            lastOurOrange = ourIsOrange
+            val ev = Evidence(brackets, goldBrackets, ringOwner, visualKings, ourIsOrange, colorVotes)
 
             // เรียนรู้เฉพาะเมื่อตำแหน่งนิ่ง กันเฟรมกลางแอนิเมชัน
             if (now - pendSince >= STABLE_MS) {
                 if (!enrollFromHomeRows(clean, feats)) {
                     if (!ready) {
-                        enrollByClustering(clean, feats, brackets)
+                        enrollByClustering(clean, feats, ev)
                     } else {
                         checkMismatch(clean, feats, now)
-                        checkBracketVeto(clean, feats, brackets, now)
+                        checkVeto(clean, feats, ev, now)
                     }
                 }
             }
@@ -176,7 +209,10 @@ class PieceSideClassifier(
         if (!ready) return null
 
         val side = IntArray(64)
-        for (k in occ) side[k] = sideOf(feats[k] ?: return null)
+        for (k in occ) {
+            val f = feats[k] ?: return null
+            side[k] = sideOf(f)
+        }
         if (!readOnly) {
             lastFeats = feats
             lastSide = side
@@ -185,6 +221,15 @@ class PieceSideClassifier(
         }
         return side
     }
+
+    private class Evidence(
+        val green: Set<Int>,
+        val gold: Set<Int>,
+        val ringOwner: Int,
+        val visualKings: Set<Int>,
+        val ourIsOrange: Boolean?,
+        val colorVotes: IntArray?
+    )
 
     /** จำหน้าตาฮอสจากตำแหน่งที่ตัวติดตามฮอสยืนยันแล้ว (เฉพาะเฟรมที่นิ่งและไม่โดนลูกศรทับ) */
     fun learnKings(myKings: Set<Int>, oppKings: Set<Int>) {
@@ -234,13 +279,16 @@ class PieceSideClassifier(
         return sqrt(max(0f, 1f - dot))
     }
 
-    private fun medoid(ids: List<Int>, feats: Array<FloatArray?>): FloatArray {
-        var best = feats[ids[0]]!!
+    private fun medoid(ids: List<Int>, feats: Array<FloatArray?>): FloatArray? {
+        var best: FloatArray? = null
         var bestSum = Float.MAX_VALUE
         for (i in ids) {
-            val f = feats[i]!!
+            val f = feats[i] ?: continue
             var sum = 0f
-            for (j in ids) sum += dist(f, feats[j]!!)
+            for (j in ids) {
+                val g = feats[j] ?: continue
+                sum += dist(f, g)
+            }
             if (sum < bestSum) {
                 bestSum = sum
                 best = f
@@ -253,22 +301,107 @@ class PieceSideClassifier(
         val top = clean.filter { it / 8 <= 1 }
         val bot = clean.filter { it / 8 >= 6 }
         if (top.size < 6 || bot.size < 6) return false
-        val t = medoid(top, feats)
-        val b = medoid(bot, feats)
+        val t = medoid(top, feats) ?: return false
+        val b = medoid(bot, feats) ?: return false
         if (dist(t, b) < MIN_SEP) return false
         assign(b, t, isConfirmed = true)
         return true
     }
 
+    /**
+     * ตัดสินว่ากลุ่ม a หรือ b เป็นของเรา ตามลำดับหลักฐาน
+     * คืน +1 = a เป็นของเรา, -1 = b เป็นของเรา, 0 = ยังไม่ชัด
+     */
+    private fun decideByEvidence(
+        a: List<Int>,
+        b: List<Int>,
+        pa: FloatArray,
+        pb: FloatArray,
+        ev: Evidence
+    ): Int {
+        // 1) กรอบเขียว = หมากเราที่เดินได้
+        val va = a.count { it in ev.green }
+        val vb = b.count { it in ev.green }
+        if (va != vb) return if (va > vb) 1 else -1
+        // 2) กรอบทอง = หมากที่เพิ่งเดินจบ: วงแหวนอยู่ฝั่งคู่แข่ง -> เป็นของเรา และกลับกัน
+        if (ev.ringOwner != 0) {
+            val ga = a.count { it in ev.gold }
+            val gb = b.count { it in ev.gold }
+            if (ga != gb) {
+                val goldIsMine = ev.ringOwner == OPP
+                val aHasGold = ga > gb
+                return if (aHasGold == goldIsMine) 1 else -1
+            }
+        }
+        // 3) หมากธรรมดาที่ยืนแถวสุดขอบ: แถวล่าง = เรา, แถวบน = คู่แข่ง (ถ้าเป็นฮอสต้องเลื่อนขั้นแล้ว)
+        val sa = rowScore(a, ev)
+        val sb = rowScore(b, ev)
+        if (sa != sb) return if (sa > sb) 1 else -1
+        // 4) สีส้ม/ขาวของหมากเทียบกับสีที่ระบบรู้ว่าเราถืออยู่
+        val orange = ev.ourIsOrange
+        val votes = ev.colorVotes
+        if (orange != null && votes != null) {
+            val ca = a.sumOf { votes[it] }
+            val cb = b.sumOf { votes[it] }
+            if (kotlin.math.abs(ca - cb) >= 2) {
+                val aMoreOrange = ca > cb
+                return if (aMoreOrange == orange) 1 else -1
+            }
+        }
+        // 5) สกินของเราจากแมตช์ก่อน (เลือกช่องที่ตรงกับฝั่งผู้เดินก่อน)
+        loadSaved()
+        val cands = savedCandidates(ev.ourIsOrange)
+        if (cands.isNotEmpty()) {
+            val da = cands.minOf { dist(it, pa) }
+            val db = cands.minOf { dist(it, pb) }
+            if (min(da, db) < SAVED_MATCH && kotlin.math.abs(da - db) >= SAVED_MARGIN) {
+                return if (da < db) 1 else -1
+            }
+        }
+        // 6) ตำแหน่ง: ใช้เฉพาะเมื่อสองกลุ่มอยู่ห่างกันอย่างน้อย 2 แถว
+        val ra = a.sumOf { it / 8 }.toFloat() / max(1, a.size)
+        val rb = b.sumOf { it / 8 }.toFloat() / max(1, b.size)
+        if (ra - rb >= 2f) return 1
+        if (rb - ra >= 2f) return -1
+        return 0
+    }
+
+    /** คะแนนความเป็นของเรา: หมากธรรมดาแถวล่างสุด +1, หมากธรรมดาแถวบนสุด -1 */
+    private fun rowScore(group: List<Int>, ev: Evidence): Int {
+        var s = 0
+        for (k in group) {
+            if (k in ev.visualKings) continue
+            val row = k / 8
+            if (row == 7) s++ else if (row == 0) s--
+        }
+        return s
+    }
+
+    private fun savedCandidates(ourIsOrange: Boolean?): List<FloatArray> {
+        val out = ArrayList<FloatArray>(3)
+        when (ourIsOrange) {
+            true -> savedFirst?.let { out.add(it) }
+            false -> savedSecond?.let { out.add(it) }
+            null -> {
+                savedFirst?.let { out.add(it) }
+                savedSecond?.let { out.add(it) }
+            }
+        }
+        savedLegacy?.let { out.add(it) }
+        return out
+    }
+
     private fun enrollByClustering(
         clean: List<Int>,
         feats: Array<FloatArray?>,
-        brackets: Set<Int>
+        ev: Evidence
     ) {
         val n = clean.size
         if (n < 2) return
+        val fs = ArrayList<FloatArray>(n)
+        for (k in clean) fs.add(feats[k] ?: return)
         // 2-medoids แบบลองครบทุกคู่: n <= 16 จึงเบามากและได้ผลเดิมทุกครั้ง
-        val d = Array(n) { i -> FloatArray(n) { j -> dist(feats[clean[i]]!!, feats[clean[j]]!!) } }
+        val d = Array(n) { i -> FloatArray(n) { j -> dist(fs[i], fs[j]) } }
         var bi = -1
         var bj = -1
         var best = Float.MAX_VALUE
@@ -287,30 +420,13 @@ class PieceSideClassifier(
         if (bi < 0) return
         val a = clean.indices.filter { d[bi][it] <= d[bj][it] }.map { clean[it] }
         val b = clean.indices.filter { d[bi][it] > d[bj][it] }.map { clean[it] }
-        val pa = feats[clean[bi]]!!
-        val pb = feats[clean[bj]]!!
-
-        // ก) กรอบเขียว = หมากเราที่เดินได้
-        val va = a.count { it in brackets }
-        val vb = b.count { it in brackets }
-        if (va != vb) {
-            if (va > vb) assign(pa, pb, false) else assign(pb, pa, false)
-            return
+        val pa = fs[bi]
+        val pb = fs[bj]
+        when (decideByEvidence(a, b, pa, pb, ev)) {
+            1 -> assign(pa, pb, false)
+            -1 -> assign(pb, pa, false)
+            else -> Unit
         }
-        // ข) สกินของเราจากแมตช์ก่อน
-        loadSaved()
-        saved?.let { s ->
-            val da = dist(s, pa)
-            val db = dist(s, pb)
-            if (min(da, db) < SAVED_MATCH && kotlin.math.abs(da - db) >= SAVED_MARGIN) {
-                if (da < db) assign(pa, pb, false) else assign(pb, pa, false)
-                return
-            }
-        }
-        // ค) ตำแหน่ง: ใช้เฉพาะเมื่อสองกลุ่มอยู่ห่างกันอย่างน้อย 2 แถว
-        val ra = a.sumOf { it / 8 }.toFloat() / a.size
-        val rb = b.sumOf { it / 8 }.toFloat() / b.size
-        if (ra - rb >= 2f) assign(pa, pb, false) else if (rb - ra >= 2f) assign(pb, pa, false)
     }
 
     private fun assign(newMine: FloatArray, newOpp: FloatArray, isConfirmed: Boolean) {
@@ -333,10 +449,22 @@ class PieceSideClassifier(
         vetoHits = 0
         // บันทึกเฉพาะป้ายที่ได้จากตำแหน่งเริ่มเกม
         if (isConfirmed && changed) {
-            saved = newMine
+            when (lastOurOrange) {
+                true -> savedFirst = newMine
+                false -> savedSecond = newMine
+                null -> savedLegacy = newMine
+            }
             savedLoaded = true
-            saveSkin("v2:" + newMine.joinToString(","))
+            saveSkin(encodeSaved())
         }
+    }
+
+    private fun encodeSaved(): String {
+        val f = savedFirst?.joinToString(",") ?: ""
+        val s = savedSecond?.joinToString(",") ?: ""
+        val l = savedLegacy
+        return if (l != null && f.isEmpty() && s.isEmpty()) "v2:" + l.joinToString(",")
+        else "v3:F:$f|S:$s"
     }
 
     private fun dropPrototypes() {
@@ -353,8 +481,8 @@ class PieceSideClassifier(
     /** หมากส่วนใหญ่ไม่เหมือน prototype เลยนานพอ = สกินเปลี่ยน -> เรียนใหม่ */
     private fun checkMismatch(clean: List<Int>, feats: Array<FloatArray?>, now: Long) {
         val unknown = clean.count {
-            val f = feats[it]!!
-            distTo(f, mine, mineKing) > UNKNOWN && distTo(f, opp, oppKing) > UNKNOWN
+            val f = feats[it]
+            f != null && distTo(f, mine, mineKing) > UNKNOWN && distTo(f, opp, oppKing) > UNKNOWN
         }
         if (unknown * 2 <= clean.size) {
             mismatchSince = 0L
@@ -364,17 +492,45 @@ class PieceSideClassifier(
         if (now - mismatchSince >= MISMATCH_MS) dropPrototypes()
     }
 
-    /** ป้ายที่ยังไม่ confirmed: ถ้ากรอบเขียวอยู่บนฝั่ง OPP ล้วนซ้ำๆ ให้สลับ */
-    private fun checkBracketVeto(
+    /** ป้ายที่ยังไม่ confirmed: ถ้าหลักฐานตำแหน่ง (กรอบเขียว/ทอง/แถวสุดขอบ) ขัดแย้งซ้ำๆ ให้สลับ */
+    private fun checkVeto(
         clean: List<Int>,
         feats: Array<FloatArray?>,
-        brackets: Set<Int>,
+        ev: Evidence,
         now: Long
     ) {
         if (confirmed) return
-        val marked = clean.filter { it in brackets }
-        if (marked.isEmpty()) return
-        if (marked.any { sideOf(feats[it]!!) == MINE }) {
+        var evidence = false
+        var contradiction = false
+        fun sideAt(k: Int): Int? = feats[k]?.let { sideOf(it) }
+
+        val marked = clean.filter { it in ev.green }
+        if (marked.isNotEmpty()) {
+            evidence = true
+            if (marked.none { sideAt(it) == MINE }) contradiction = true
+        }
+        if (!evidence && ev.ringOwner != 0) {
+            val gold = clean.filter { it in ev.gold }
+            if (gold.isNotEmpty()) {
+                evidence = true
+                val want = if (ev.ringOwner == OPP) MINE else OPP
+                if (gold.none { sideAt(it) == want }) contradiction = true
+            }
+        }
+        if (!evidence) {
+            val bottomMen = clean.filter { it / 8 == 7 && it !in ev.visualKings }
+            val topMen = clean.filter { it / 8 == 0 && it !in ev.visualKings }
+            if (bottomMen.isNotEmpty() || topMen.isNotEmpty()) {
+                evidence = true
+                val badBottom = bottomMen.any { sideAt(it) == OPP }
+                val badTop = topMen.any { sideAt(it) == MINE }
+                val goodBottom = bottomMen.any { sideAt(it) == MINE }
+                val goodTop = topMen.any { sideAt(it) == OPP }
+                if ((badBottom || badTop) && !goodBottom && !goodTop) contradiction = true
+            }
+        }
+        if (!evidence) return
+        if (!contradiction) {
             vetoSince = 0L
             vetoHits = 0
             return
@@ -394,12 +550,26 @@ class PieceSideClassifier(
         if (savedLoaded) return
         savedLoaded = true
         val s = loadSkin() ?: return
-        if (!s.startsWith("v2:")) return
-        val parts = s.substring(3).split(',')
-        if (parts.size != DIM) return
+        if (s.startsWith("v2:")) {
+            savedLegacy = parseVec(s.substring(3))
+            return
+        }
+        if (s.startsWith("v3:F:")) {
+            val body = s.substring(5)
+            val cut = body.indexOf("|S:")
+            if (cut < 0) return
+            savedFirst = parseVec(body.substring(0, cut))
+            savedSecond = parseVec(body.substring(cut + 3))
+        }
+    }
+
+    private fun parseVec(csv: String): FloatArray? {
+        if (csv.isEmpty()) return null
+        val parts = csv.split(',')
+        if (parts.size != DIM) return null
         val out = FloatArray(DIM)
-        for (i in 0 until DIM) out[i] = parts[i].toFloatOrNull() ?: return
-        saved = out
+        for (i in 0 until DIM) out[i] = parts[i].toFloatOrNull() ?: return null
+        return out
     }
 
     private fun toHsv(r: Int, g: Int, b: Int, out: FloatArray) {

@@ -22,11 +22,16 @@ object FreedUciEngine {
     private const val EOF_SENTINEL = "__FREED_EOF__"
     private const val INTERRUPTED_SENTINEL = "__FREED_INTERRUPTED__"
     private const val SEARCH_CACHE_MAX = 32
+    private const val NNUE_FILE_NAME = "freed_v3_0d8f04a8.mknnue"
 
     data class SearchResult(
         val move: MakhosEngine.Move,
         val hasScore: Boolean,
-        val isForcedWin: Boolean
+        val isForcedWin: Boolean,
+        val evalCp: Int = 0,
+        val isBookHit: Boolean = false,
+        val isTbHit: Boolean = false,
+        val wdlOutcome: String? = null
     )
 
     @Volatile private var appContext: Context? = null
@@ -56,7 +61,7 @@ object FreedUciEngine {
     private val options = HashSet<String>()
     @Volatile private var currentBookMode = "safe"
     private var appliedBookMode = ""
-    @Volatile private var lastStatusSummary = "กำลังเตรียม Freed V2..."
+    @Volatile private var lastStatusSummary = "กำลังเตรียม Freed V3..."
     @Volatile private var lastStartFailAtMs = 0L
     private val booting = AtomicBoolean(false)
     private val latestReq = AtomicInteger(0)
@@ -191,10 +196,10 @@ object FreedUciEngine {
             if (!initialized || process?.isAlive != true) return
             try {
                 if (flushNewGameLocked(w, q)) return
-                shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
+                shutdownLocked("Freed V3 กำลังรีสตาร์ต...")
                 needsReboot = true
             } catch (_: Exception) {
-                shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
+                shutdownLocked("Freed V3 กำลังรีสตาร์ต...")
                 needsReboot = true
             }
         }
@@ -218,7 +223,7 @@ object FreedUciEngine {
         clearSearchCache()
         controlExecutor.execute {
             synchronized(this) {
-                shutdownLocked("Freed V2 หยุดทำงาน")
+                shutdownLocked("Freed V3 หยุดทำงาน")
             }
         }
     }
@@ -233,7 +238,7 @@ object FreedUciEngine {
         doneResult = null
         doneAtMs = 0L
         clearSearchCache()
-        if (statusOnShutdown != null && lastStatusSummary.startsWith("Freed V2 พร้อม")) {
+        if (statusOnShutdown != null && lastStatusSummary.startsWith("Freed ")) {
             lastStatusSummary = statusOnShutdown
         }
         try {
@@ -377,6 +382,9 @@ object FreedUciEngine {
             val bookFile = copyAssetIfPresent(ctx, "freed_book.dat", "freed_book_v2.mkbook.gz")
                 ?: copyAssetIfPresent(ctx, "freed_book.mkbook.gz", "freed_book_v2.mkbook.gz")
             val tbInfo = extractTbDirIfPresent(ctx)
+            // Freed V3 ships NNUE weights as an external SHA-256 pinned .mknnue; without it every search ends in "bestmove (none)"
+            val nnueFile = copyAssetIfPresent(ctx, "freed_nnue.dat", NNUE_FILE_NAME)
+                ?: copyAssetIfPresent(ctx, "model.mknnue", NNUE_FILE_NAME)
 
             // Tables are pre-verified with FNV-1a during build; --skip-tb-verify enables instant mmap startup
             val pb = ProcessBuilder(bin.absolutePath, "uci", "--skip-tb-verify")
@@ -424,7 +432,7 @@ object FreedUciEngine {
             }
             if (!gotUciOk) {
                 lastStartFailAtMs = SystemClock.elapsedRealtime()
-                lastStatusSummary = "Freed V2 ไม่ตอบ uciok (ใช้เอนจินสำรอง)"
+                lastStatusSummary = "Freed V3 ไม่ตอบ uciok (ใช้เอนจินสำรอง)"
                 shutdownLocked()
                 return false
             }
@@ -436,6 +444,16 @@ object FreedUciEngine {
             setOpt(w, "Hash", hashMb.toString())
             if (options.contains("Rules")) {
                 setOpt(w, "Rules", "invincible2")
+            }
+            val nnueRequired = options.contains("NnueFile")
+            if (nnueRequired && nnueFile == null) {
+                lastStartFailAtMs = SystemClock.elapsedRealtime()
+                lastStatusSummary = "ไม่พบโมเดล NNUE (ใช้เอนจินสำรอง)"
+                shutdownLocked()
+                return false
+            }
+            if (nnueFile != null && nnueRequired) {
+                setOpt(w, "NnueFile", nnueFile.absolutePath)
             }
             val bookEnabled = bookFile != null && (options.isEmpty() || options.contains("BookFile"))
             if (bookEnabled && bookFile != null) {
@@ -454,12 +472,19 @@ object FreedUciEngine {
             send(w, "isready")
             var gotReady = false
             var tbVerifiedReady = false
+            var nnueVerified = !nnueRequired
+            var nnueFailed = false
             val readyDeadline = SystemClock.elapsedRealtime() + 25000L
             while (SystemClock.elapsedRealtime() < readyDeadline) {
                 val line = pollLine(q, readyDeadline) ?: break
                 val trimmed = line.trim()
                 if (trimmed.contains("clockless TB") && trimmed.contains("ready")) {
                     tbVerifiedReady = true
+                }
+                if (trimmed.contains("nnue loaded")) {
+                    nnueVerified = true
+                } else if (trimmed.contains("NNUE load failed") || trimmed.contains("NNUE build requires")) {
+                    nnueFailed = true
                 }
                 if (trimmed == "readyok") {
                     gotReady = true
@@ -468,7 +493,14 @@ object FreedUciEngine {
             }
             if (!gotReady) {
                 lastStartFailAtMs = SystemClock.elapsedRealtime()
-                lastStatusSummary = "Freed V2 ไม่ตอบ readyok (ใช้เอนจินสำรอง)"
+                lastStatusSummary = "Freed V3 ไม่ตอบ readyok (ใช้เอนจินสำรอง)"
+                shutdownLocked()
+                return false
+            }
+            if (nnueFailed || !nnueVerified) {
+                lastStartFailAtMs = SystemClock.elapsedRealtime()
+                lastStatusSummary = "Freed V3 โหลด NNUE ไม่สำเร็จ (ใช้เอนจินสำรอง)"
+                Log.w(TAG, "NNUE not verified (failed=$nnueFailed)")
                 shutdownLocked()
                 return false
             }
@@ -477,7 +509,7 @@ object FreedUciEngine {
             val tags = ArrayList<String>(5)
             tags.add("${threads}T")
             tags.add("${hashMb}MB")
-            // NNUE weights are compiled directly into libfreed.so (arm64-neon / arm64-dotprod)
+            // MKNNUE9 weights are loaded from the bundled, SHA-256 pinned freed_nnue.dat
             tags.add("NNUE")
             if (bookEnabled) tags.add("Book")
             if (tbVerifiedReady && tbInfo != null) {
@@ -485,12 +517,12 @@ object FreedUciEngine {
             } else if (tbInfo != null && options.contains("ClocklessTbDir")) {
                 Log.w(TAG, "Clockless TB not verified ready: ${tbInfo.first.absolutePath}")
             }
-            lastStatusSummary = "Freed V2 พร้อม (${tags.joinToString(" · ")})"
+            lastStatusSummary = "Freed V3 พร้อม (${tags.joinToString(" · ")})"
             Log.i(TAG, lastStatusSummary)
             true
         } catch (e: Exception) {
             lastStartFailAtMs = SystemClock.elapsedRealtime()
-            lastStatusSummary = "Freed V2 เริ่มไม่สำเร็จ (ใช้เอนจินสำรอง)"
+            lastStatusSummary = "Freed V3 เริ่มไม่สำเร็จ (ใช้เอนจินสำรอง)"
             Log.e(TAG, "Failed to start Freed UCI", e)
             shutdownLocked()
             false
@@ -615,6 +647,62 @@ object FreedUciEngine {
 
     private data class PositionState(val positionCmd: String, val historySensitive: Boolean)
 
+    private fun countPieces(board: Array<IntArray>): Int {
+        var n = 0
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 == 1 && board[r][c] != MakhosEngine.EMPTY) n++
+            }
+        }
+        return n
+    }
+
+    private fun isQuietKingMove(board: Array<IntArray>, m: MakhosEngine.Move): Boolean {
+        if (m.captures.isNotEmpty()) return false
+        val p = board[m.fromRow][m.fromCol]
+        return p == MakhosEngine.P_KING || p == MakhosEngine.O_KING
+    }
+
+    /**
+     * Finds a two-ply continuation (side-to-move move, then the opposite side's reply) that turns
+     * [prev] into [target]; used when the ponder frame between our move and the reply was missed.
+     */
+    private fun findTwoPlyBridge(
+        prev: Array<IntArray>,
+        prevTurn: Boolean,
+        target: Array<IntArray>
+    ): Pair<MakhosEngine.Move, MakhosEngine.Move>? {
+        for (m1 in generateLegalMoves(prev, prevTurn)) {
+            val mid = applyMove(prev, m1, prevTurn)
+            for (m2 in generateLegalMoves(mid, !prevTurn)) {
+                if (boardsEqual(applyMove(mid, m2, !prevTurn), target)) return m1 to m2
+            }
+        }
+        return null
+    }
+
+    /**
+     * True when [next] is reachable from [prev] by exactly one legal move of the side to move
+     * ([maxPlies] = 1) or by an alternating sequence of up to [maxPlies] legal moves (1..2),
+     * or when nothing changed at all. Used by the overlay as a legal-transition sanity filter so a
+     * mid-animation frame is never searched.
+     */
+    fun isLegalTransition(
+        prev: Array<IntArray>,
+        prevIsPlayerTurn: Boolean,
+        next: Array<IntArray>,
+        maxPlies: Int = 1
+    ): Boolean {
+        if (boardsEqual(prev, next)) return true
+        val first = generateLegalMoves(prev, prevIsPlayerTurn)
+        for (m in first) {
+            val after = applyMove(prev, m, prevIsPlayerTurn)
+            if (boardsEqual(after, next)) return true
+        }
+        if (maxPlies >= 2) return findTwoPlyBridge(prev, prevIsPlayerTurn, next) != null
+        return false
+    }
+
     /**
      * Tracks legal move history for repetition and 80-ply draw avoidance.
      * Appends a move ONLY when the new board matches an exact legal move from the previous board;
@@ -630,6 +718,34 @@ object FreedUciEngine {
                     val cmd = if (histMoves.isEmpty()) "position fen $baseFen" else "position fen $baseFen moves ${histMoves.joinToString(" ")}"
                     val repCount = histFenCounts[currentFen] ?: 1
                     return PositionState(cmd, repCount > 1 || histMoves.size >= 50)
+                }
+                if (prevTurn == isPlayerTurn && histMoves.size < 78) {
+                    // Missed the in-between ply (e.g. no ponder frame): bridge two plies so quiet King shuffles
+                    // still feed the repetition / 80-ply draw clock instead of silently resetting it.
+                    val bridge = findTwoPlyBridge(prevBoard, prevTurn, board)
+                    if (bridge != null) {
+                        val (m1, m2) = bridge
+                        val mid = applyMove(prevBoard, m1, prevTurn)
+                        if (isQuietKingMove(prevBoard, m1) && isQuietKingMove(mid, m2)) {
+                            val midFen = buildFen(mid, !prevTurn)
+                            histMoves.add(formatUciMove(m1))
+                            histMoves.add(formatUciMove(m2))
+                            histFenCounts[midFen] = (histFenCounts[midFen] ?: 0) + 1
+                            val newCount = (histFenCounts[currentFen] ?: 0) + 1
+                            histFenCounts[currentFen] = newCount
+                            histLastBoard = Array(8) { board[it].copyOf() }
+                            histLastTurn = isPlayerTurn
+                            val cmd = "position fen $baseFen moves ${histMoves.joinToString(" ")}"
+                            return PositionState(cmd, newCount > 1 || histMoves.size >= 40)
+                        }
+                        histBaseFen = currentFen
+                        histLastBoard = Array(8) { board[it].copyOf() }
+                        histLastTurn = isPlayerTurn
+                        histMoves.clear()
+                        histFenCounts.clear()
+                        histFenCounts[currentFen] = 1
+                        return PositionState("position fen $currentFen", false)
+                    }
                 }
                 if (prevTurn != isPlayerTurn && histMoves.size < 80) {
                     val legalFromPrev = generateLegalMoves(prevBoard, prevTurn)
@@ -821,7 +937,7 @@ object FreedUciEngine {
             q.clear()
 
             if (pendingNewGame && !flushNewGameLocked(w, q)) {
-                shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
+                shutdownLocked("Freed V3 กำลังรีสตาร์ต...")
                 return null
             }
 
@@ -865,6 +981,9 @@ object FreedUciEngine {
             var cpForcedWin = false
             var wdlOutcome: String? = null
             var positionError = false
+            var bookHit = false
+            var tbDecisive = 0L
+            var maxDepthSeen = 0
             val deadline = SystemClock.elapsedRealtime() + moveTimeMs + 1400L
             try {
                 while (SystemClock.elapsedRealtime() < deadline) {
@@ -904,21 +1023,34 @@ object FreedUciEngine {
                                     wdlOutcome = wdl
                                     hasScore = true
                                 }
+                            } else if (msg.startsWith("book hit")) {
+                                bookHit = true
+                            } else if (msg.startsWith("tablebase ")) {
+                                // "tablebase probes N draws N decisive N errors N" is a statistics line, not a failure
+                                val toks = msg.split(' ')
+                                val di = toks.indexOf("decisive")
+                                if (di >= 0 && di + 1 < toks.size) {
+                                    tbDecisive = toks[di + 1].toLongOrNull() ?: 0L
+                                }
                             } else {
                                 val low = msg.lowercase()
-                                if (low.contains("error") || low.contains("invalid") || low.contains("illegal")) {
+                                if (low.startsWith("error") || low.contains("invalid") || low.contains("illegal")) {
                                     Log.w(TAG, "Freed engine error: $msg (cmd=$positionCmd)")
                                     positionError = true
                                 }
                             }
                         } else if (!isBound) {
+                            if (trimmed.startsWith("info depth ")) {
+                                val dTok = trimmed.removePrefix("info depth ").trim().split(' ').firstOrNull()
+                                dTok?.toIntOrNull()?.let { d -> if (d > maxDepthSeen) maxDepthSeen = d }
+                            }
                             val cpIdx = trimmed.indexOf(" score cp ")
                             if (cpIdx >= 0) {
                                 val tok = trimmed.substring(cpIdx + 10).trim().split(' ').firstOrNull()
                                 tok?.toIntOrNull()?.let { cp ->
                                     lastScore = cp
                                     hasScore = true
-                                    // Freed V2 official proven-win band (freed_uci.c: score >= 400000 == WDL WIN)
+                                    // Freed V3 official proven-win band (freed_uci.c: score >= 400000 == WDL WIN)
                                     cpForcedWin = (cp >= 400000)
                                 }
                             }
@@ -995,7 +1127,7 @@ object FreedUciEngine {
 
             if (!gotReply) {
                 // Still unresponsive or EOF: kill process cleanly so next turn starts fresh
-                shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
+                shutdownLocked("Freed V3 กำลังรีสตาร์ต...")
                 return null
             }
             if (wasInterrupted || reqId != latestReq.get() || positionError) return null
@@ -1070,10 +1202,24 @@ object FreedUciEngine {
                 score = finalScore,
                 path = matched.path
             )
-            SearchResult(move = move, hasScore = hasScore, isForcedWin = isForcedWin)
+            val pieceCount = countPieces(board)
+            val hasExactWdl = wdlOutcome == "WIN" || wdlOutcome == "DRAW" || wdlOutcome == "LOSS" || isForcedWin
+            val tbHit = !bookHit && (
+                (pieceCount <= 5 && (hasExactWdl || tbDecisive > 0L || maxDepthSeen <= 1)) ||
+                (pieceCount in 6..7 && hasExactWdl && tbDecisive > 0L)
+            )
+            SearchResult(
+                move = move,
+                hasScore = hasScore,
+                isForcedWin = isForcedWin,
+                evalCp = finalScore,
+                isBookHit = bookHit,
+                isTbHit = tbHit,
+                wdlOutcome = wdlOutcome
+            )
         } catch (e: Exception) {
             Log.e(TAG, "Freed UCI search error", e)
-            shutdownLocked("Freed V2 กำลังรีสตาร์ต...")
+            shutdownLocked("Freed V3 กำลังรีสตาร์ต...")
             null
         }
     }
@@ -1091,7 +1237,7 @@ object FreedUciEngine {
         fun isKingPiece(p: Int) = (p == MakhosEngine.P_KING || p == MakhosEngine.O_KING)
 
         // Thai Checkers rule: captured pieces are removed immediately during a multi-jump
-        // (matches Freed V2 movegen_ref.c), so a king may pass through or land on vacated squares.
+        // (matches Freed V3 movegen_ref.c), so a king may pass through or land on vacated squares.
         fun dfsJumps(
             b: Array<IntArray>,
             fromR: Int,
