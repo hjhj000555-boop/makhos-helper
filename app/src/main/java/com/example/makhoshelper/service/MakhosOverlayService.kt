@@ -745,7 +745,7 @@ class MakhosOverlayService : AccessibilityService() {
         //      overrides stuck green brackets when opponent lags
         //    - Bot (portrait): bottom/top clock tick + green brackets
         val bracketCells = findGreenBracketCells(frame, boardLeft, boardTop, cellW, cellH, topBg, botBg)
-        val goldCells = findGoldBracketCells(frame, boardLeft, boardTop, cellW, cellH)
+        val goldCells = findGoldBracketCells(frame, boardLeft, boardTop, cellW, cellH, topBg, botBg)
 
         // Avatar turn ring (landscape): read every frame. Calibrated directly on 1612x720 frames
         // (lit ring measures 15-20%, unlit ring 0%; immune to "+11" bonus animations).
@@ -2430,7 +2430,7 @@ class MakhosOverlayService : AccessibilityService() {
                 var feat: FloatArray? = null
                 fun feature(): FloatArray =
                     feat ?: sides.feature(bitmap, cellX, cellY, cellW, cellH, role != 0).also { feat = it }
-                val code = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, role) { sides.looksKnown(feature()) }
+                val code = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, role, arrowVisible) { sides.looksKnown(feature()) }
                 if (code == MakhosEngine.EMPTY) continue
                 board[r][c] = code
                 occ.add(k)
@@ -2483,6 +2483,7 @@ class MakhosOverlayService : AccessibilityService() {
                 val cx = boardLeft + c * cellW
                 val cy = boardTop + r * cellH
                 var gCnt = 0
+                var cornerMask = 0
                 for (dx in dxs) {
                     val x = (cx + cellW * dx).toInt().coerceIn(0, bmp.width - 1)
                     for (dy in dys) {
@@ -2491,20 +2492,28 @@ class MakhosOverlayService : AccessibilityService() {
                         val rr = Color.red(p)
                         val gg = Color.green(p)
                         val bb = Color.blue(p)
-                        if (gg > 145 && (gg - rr) > 35 && (gg - bb) > 40 && (gg - bg[1]) > 35f) gCnt++
+                        if (gg > 170 && (gg - rr) > 50 && (gg - bb) > 50 && (gg - bg[1]) > 45f) {
+                            gCnt++
+                            val q = (if (dx > 0.5f) 1 else 0) or (if (dy > 0.5f) 2 else 0)
+                            cornerMask = cornerMask or (1 shl q)
+                        }
                     }
                 }
-                if (gCnt >= 3) result.add(r to c)
+                val cornersHit = (cornerMask and 1) + ((cornerMask shr 1) and 1) +
+                    ((cornerMask shr 2) and 1) + ((cornerMask shr 3) and 1)
+                if (cornersHit >= 2 || gCnt >= 5) result.add(r to c)
             }
         }
         return result
     }
-        private fun findGoldBracketCells(
+    private fun findGoldBracketCells(
         bmp: PixelFrame,
         boardLeft: Float,
         boardTop: Float,
         cellW: Float,
-        cellH: Float
+        cellH: Float,
+        topBg: FloatArray,
+        botBg: FloatArray
     ): List<Pair<Int, Int>> {
         val result = ArrayList<Pair<Int, Int>>()
         val dxs = floatArrayOf(0.03f, 0.05f, 0.07f, 0.09f, 0.91f, 0.93f, 0.95f, 0.97f)
@@ -2512,6 +2521,7 @@ class MakhosOverlayService : AccessibilityService() {
         val midDxs = floatArrayOf(0.35f, 0.45f, 0.55f, 0.65f)
         val midDys = floatArrayOf(0.03f, 0.06f, 0.94f, 0.97f)
         for (r in 0..7) {
+            val bg = if (r <= 3) topBg else botBg
             for (c in 0..7) {
                 if ((r + c) % 2 != 1) continue
                 val cx = boardLeft + c * cellW
@@ -2525,7 +2535,8 @@ class MakhosOverlayService : AccessibilityService() {
                         val rr = Color.red(p)
                         val gg = Color.green(p)
                         val bb = Color.blue(p)
-                        if (rr > 175 && gg > 130 && bb < 95 && (rr - bb) > 105 && (gg - bb) > 65) {
+                        val diffBg = abs(rr - bg[0]) + abs(gg - bg[1]) + abs(bb - bg[2])
+                        if (rr > 175 && gg > 130 && bb < 95 && (rr - bb) > 105 && (gg - bb) > 65 && diffBg > 65f && (rr + gg) - (bg[0] + bg[1]) > 45f) {
                             goldCnt++
                         }
                     }
@@ -2541,7 +2552,8 @@ class MakhosOverlayService : AccessibilityService() {
                         val rr = Color.red(p)
                         val gg = Color.green(p)
                         val bb = Color.blue(p)
-                        if (rr > 175 && gg > 130 && bb < 95 && (rr - bb) > 105 && (gg - bb) > 65) midGold++
+                        val diffBg = abs(rr - bg[0]) + abs(gg - bg[1]) + abs(bb - bg[2])
+                        if (rr > 175 && gg > 130 && bb < 95 && (rr - bb) > 105 && (gg - bb) > 65 && diffBg > 65f && (rr + gg) - (bg[0] + bg[1]) > 45f) midGold++
                     }
                 }
                 if (midGold <= 2) result.add(r to c)
@@ -2603,8 +2615,8 @@ class MakhosOverlayService : AccessibilityService() {
     private fun isOverlayArrowPixel(r: Int, g: Int, bl: Int): Boolean {
         // Electric Cyan (#00E5FF) & anti-aliased fringe over white/wood pixels
         val isCyan = r < 120 && g > 170 && bl > 185 && (bl - r) > 75 && (g - r) > 60
-        // Hot Magenta (#FF2E93) & anti-aliased fringe
-        val isMagenta = r > 155 && g < 125 && bl > 85 && bl < 210 && (r - g) > 65
+        // Hot Magenta (#FF2E93) & anti-aliased fringe; (r - bl) > 45 avoids purple/fuchsia casino chips (bl ≈ r)
+        val isMagenta = r > 155 && g < 125 && bl > 85 && bl < 210 && (r - g) > 65 && (r - bl) > 45
         return isCyan || isMagenta
     }
 
@@ -3149,15 +3161,16 @@ class MakhosOverlayService : AccessibilityService() {
                 stats.add(PatchStat(sqrt(variance).toFloat(), mr, mg, mb))
             }
         }
-        if (stats.isEmpty()) return floatArrayOf(120f, 80f, 50f)
+        if (stats.isEmpty()) return floatArrayOf(120f, 80f, 50f, 5f)
         val pick = stats.sortedBy { it.std }.take(4)
         val rs = pick.map { it.r }.sorted()
         val gs = pick.map { it.g }.sorted()
         val bs = pick.map { it.b }.sorted()
+        val stds = pick.map { it.std }.sorted()
         val mid = pick.size / 2
-        return floatArrayOf(rs[mid], gs[mid], bs[mid])
+        return floatArrayOf(rs[mid], gs[mid], bs[mid], stds[mid])
     }
-        private fun classifyCell(
+    private fun classifyCell(
         bmp: PixelFrame,
         cellX: Float,
         cellY: Float,
@@ -3165,6 +3178,7 @@ class MakhosOverlayService : AccessibilityService() {
         cellH: Float,
         bg: FloatArray,
         arrowRole: Int = 0,
+        arrowOn: Boolean = false,
         known: () -> Boolean
     ): Int {
         // 1) Occupancy gate: inner 56% core on ring cells stays 100% inside our hollow overlay rings (0% overlap);
@@ -3209,9 +3223,9 @@ class MakhosOverlayService : AccessibilityService() {
                 // On cells currently covered by our own arrow overlay, also skip anti-aliased cyan/magenta-over-wood
                 // fringe (and dark shaft halo on intermediate shaft cells) so our overlay NEVER creates phantom pieces.
                 val nearShaft = if (arrowRole >= 2) isNearArrowShaft(x, y, cellX, cellY, cellW, cellH, arrowRole) else false
-                // The cyan/magenta arrow is skipped on EVERY cell (ours or the game's own arrow), so a
-                // line crossing a cell never hides the piece under it nor creates a phantom one.
-                val isArrowPx = isOverlayArrowPixel(r, g, bl)
+                // Skip overlay arrow pixels only when an arrow is actually active (protects purple/cyan cap skins)
+                val checkArrow = arrowRole > 0 || arrowOn
+                val isArrowPx = checkArrow && isOverlayArrowPixel(r, g, bl)
                 sampled++
                 if (isArrowPx) arrowPx++
                 val isSmokeOrSpark = isArrowPx || isArrowShaftArtifact(r, g, bl, bg, nearShaft)
@@ -3255,13 +3269,28 @@ class MakhosOverlayService : AccessibilityService() {
             arrowRole == 0 && arrowFrac in 0.04f..0.60f -> 48f
             else -> 45f
         }
+        val checkArrow = arrowRole > 0 || arrowOn
+        var cachedRimContrast = -1f
+        fun rimContrast(): Float {
+            if (cachedRimContrast < 0f) {
+                cachedRimContrast = measureCapRimContrast(bmp, cellX, cellY, cellW, cellH, bg, arrowRole, checkArrow)
+            }
+            return cachedRimContrast
+        }
         if (bgDiffPct < minBgDiff) {
             // Skin-agnostic fallback for dark/split/low-contrast caps (e.g., Yin-Yang or dark cap on black tile):
             // requires textured interior (immune to hollow overlay/previous-move rings) + crisp 3D circular rim.
             val minFallbackBg = if (arrowRole >= 2) 28f else 18f
             if (bgDiffPct < minFallbackBg || centerLumStd < 13.0) return MakhosEngine.EMPTY
-            val rimContrast = measureCapRimContrast(bmp, cellX, cellY, cellW, cellH, bg, arrowRole)
-            if (rimContrast < 75f) return MakhosEngine.EMPTY
+            if (rimContrast() < 75f) return MakhosEngine.EMPTY
+        }
+
+        // High-texture boards (e.g. Crystal facets, Kevlar weave, Jeans): empty tiles have high local pixel noise
+        // but nearly identical mean color between inner disk/ring and outer tile border.
+        val bgNoise = if (bg.size >= 4) bg[3] else 0f
+        if (bgNoise >= 15f) {
+            val centerOuter = measureCenterOuterContrast(bmp, cellX, cellY, cellW, cellH, bg, arrowRole, checkArrow)
+            if (centerOuter < 24f || rimContrast() < 75f) return MakhosEngine.EMPTY
         }
 
         val whitePct = whiteCnt * 100f / total
@@ -3273,11 +3302,14 @@ class MakhosOverlayService : AccessibilityService() {
         val meanSat = sumSat / total
         val centerSatAvg = if (centerCnt > 0) centerSatSum / centerCnt else 100.0
 
-        // Previous-move ring (orange circle on an empty square): perfectly flat interior, no cap texture
-        // and no white/teal highlights. Real caps always carry shading, a logo or a white rim.
-        if (centerLumStd < 8.5 && whitePct < 2.0f && tealPct < 2.0f && orangePct < 82.0f) return MakhosEngine.EMPTY
-        // Reject hollow previous-move ring (flat yellow/wood interior, no piece logo)
-        if (centerLumStd < 11.0 && whitePct < 2.0f && tealPct < 2.0f && orangePct < 82.0f && !known()) return MakhosEngine.EMPTY
+        // Previous-move ring (orange circle on an empty square): flat interior, no cap texture/highlights.
+        // Protect hollow-center caps (e.g., Black Nut / Silver Washer) that have a strong 3D rim and are not orange rings.
+        val flatHollowCandidate = (centerLumStd < 8.5 || (centerLumStd < 11.0 && !known())) &&
+            whitePct < 2.0f && tealPct < 2.0f && orangePct < 82.0f
+        if (flatHollowCandidate) {
+            val isHollowCap = orangePct < 15.0f && rimContrast() >= 75f
+            if (!isHollowCap) return MakhosEngine.EMPTY
+        }
 
         // 2) 8x8 RGB Template Matching
         val patch = samplePatch8x8(bmp, cellX, cellY, cellW, cellH, arrowRole, bg)
@@ -3323,7 +3355,8 @@ class MakhosOverlayService : AccessibilityService() {
         cellW: Float,
         cellH: Float,
         bg: FloatArray,
-        arrowRole: Int
+        arrowRole: Int,
+        checkArrow: Boolean = arrowRole > 0
     ): Float {
         val rays = 24
         var sum = 0f
@@ -3345,7 +3378,7 @@ class MakhosOverlayService : AccessibilityService() {
             val gOut = Color.green(pOut)
             val bOut = Color.blue(pOut)
             val nearOut = arrowRole >= 2 && isNearArrowShaft(xOut, yOut, cellX, cellY, cellW, cellH, arrowRole)
-            if (isOverlayArrowPixel(rOut, gOut, bOut) || isArrowShaftArtifact(rOut, gOut, bOut, bg, nearOut)) continue
+            if ((checkArrow && isOverlayArrowPixel(rOut, gOut, bOut)) || isArrowShaftArtifact(rOut, gOut, bOut, bg, nearOut)) continue
 
             val xIn = (cellX + cellW * (0.5f + 0.30f * ca)).toInt().coerceIn(0, bmp.width - 1)
             val yIn = (cellY + cellH * (0.5f + 0.30f * sa)).toInt().coerceIn(0, bmp.height - 1)
@@ -3354,7 +3387,7 @@ class MakhosOverlayService : AccessibilityService() {
             val gIn = Color.green(pIn)
             val bIn = Color.blue(pIn)
             val nearIn = arrowRole >= 2 && isNearArrowShaft(xIn, yIn, cellX, cellY, cellW, cellH, arrowRole)
-            if (isOverlayArrowPixel(rIn, gIn, bIn) || isArrowShaftArtifact(rIn, gIn, bIn, bg, nearIn)) continue
+            if ((checkArrow && isOverlayArrowPixel(rIn, gIn, bIn)) || isArrowShaftArtifact(rIn, gIn, bIn, bg, nearIn)) continue
 
             val xMid = (cellX + cellW * (0.5f + 0.37f * ca)).toInt().coerceIn(0, bmp.width - 1)
             val yMid = (cellY + cellH * (0.5f + 0.37f * sa)).toInt().coerceIn(0, bmp.height - 1)
@@ -3363,7 +3396,7 @@ class MakhosOverlayService : AccessibilityService() {
             val gMid = Color.green(pMid)
             val bMid = Color.blue(pMid)
             val nearMid = arrowRole >= 2 && isNearArrowShaft(xMid, yMid, cellX, cellY, cellW, cellH, arrowRole)
-            val midSkip = isOverlayArrowPixel(rMid, gMid, bMid) || isArrowShaftArtifact(rMid, gMid, bMid, bg, nearMid)
+            val midSkip = (checkArrow && isOverlayArrowPixel(rMid, gMid, bMid)) || isArrowShaftArtifact(rMid, gMid, bMid, bg, nearMid)
 
             val dIn = (abs(rIn - rOut) + abs(gIn - gOut) + abs(bIn - bOut)).toFloat()
             val dMid = if (midSkip) 0f else (abs(rMid - rOut) + abs(gMid - gOut) + abs(bMid - bOut)).toFloat()
@@ -3371,6 +3404,61 @@ class MakhosOverlayService : AccessibilityService() {
             valid++
         }
         return if (valid >= 12) sum / valid else 0f
+    }
+
+    /**
+     * Mean RGB L1 contrast between the inner disk/mid-ring of a square and its outer tile border.
+     * Separates real caps from high-texture empty boards (e.g. Crystal, Kevlar, Jeans) where
+     * local pixel std is high but inner and outer means remain nearly identical.
+     */
+    private fun measureCenterOuterContrast(
+        bmp: PixelFrame,
+        cellX: Float,
+        cellY: Float,
+        cellW: Float,
+        cellH: Float,
+        bg: FloatArray,
+        arrowRole: Int,
+        checkArrow: Boolean
+    ): Float {
+        var inR = 0.0; var inG = 0.0; var inB = 0.0; var inN = 0
+        var rgR = 0.0; var rgG = 0.0; var rgB = 0.0; var rgN = 0
+        var ouR = 0.0; var ouG = 0.0; var ouB = 0.0; var ouN = 0
+        val grid = 16
+        for (gy in 0 until grid) {
+            val v = (gy + 0.5f) / grid
+            val dv = v - 0.5f
+            val y = (cellY + cellH * v).toInt().coerceIn(0, bmp.height - 1)
+            for (gx in 0 until grid) {
+                val u = (gx + 0.5f) / grid
+                // Skip top-right square number corner on outer border
+                if (u > 0.55f && v < 0.32f) continue
+                val du = u - 0.5f
+                val dist = sqrt(du * du + dv * dv)
+                if (dist > 0.49f) continue
+                val x = (cellX + cellW * u).toInt().coerceIn(0, bmp.width - 1)
+                val p = bmp.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val bl = Color.blue(p)
+                val near = arrowRole >= 2 && isNearArrowShaft(x, y, cellX, cellY, cellW, cellH, arrowRole)
+                if ((checkArrow && isOverlayArrowPixel(r, g, bl)) || isArrowShaftArtifact(r, g, bl, bg, near)) continue
+                if (dist <= 0.30f) {
+                    inR += r; inG += g; inB += bl; inN++
+                }
+                if (dist in 0.22f..0.37f) {
+                    rgR += r; rgG += g; rgB += bl; rgN++
+                }
+                if (dist >= 0.41f) {
+                    ouR += r; ouG += g; ouB += bl; ouN++
+                }
+            }
+        }
+        if (ouN == 0) return 0f
+        val omR = ouR / ouN; val omG = ouG / ouN; val omB = ouB / ouN
+        val inDiff = if (inN > 0) (abs(inR / inN - omR) + abs(inG / inN - omG) + abs(inB / inN - omB)).toFloat() else 0f
+        val rgDiff = if (rgN > 0) (abs(rgR / rgN - omR) + abs(rgG / rgN - omG) + abs(rgB / rgN - omB)).toFloat() else 0f
+        return max(inDiff, rgDiff)
     }
 
     private fun attachOverlayNow() {

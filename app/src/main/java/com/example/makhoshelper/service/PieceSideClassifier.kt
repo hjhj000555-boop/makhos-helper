@@ -183,6 +183,12 @@ class PieceSideClassifier(
     ): IntArray? {
         if (!readOnly) {
             val now = clock()
+            if (ourIsOrange != null) {
+                if (ready && lastOurOrange != null && lastOurOrange != ourIsOrange) {
+                    allowReEnroll()
+                }
+                lastOurOrange = ourIsOrange
+            }
             var mask = 0L
             for (k in occ) mask = mask or (1L shl k)
             if (mask != pendMask) {
@@ -190,7 +196,6 @@ class PieceSideClassifier(
                 pendSince = now
             }
             val clean = occ.filter { it !in masked && feats[it] != null }
-            lastOurOrange = ourIsOrange
             val ev = Evidence(brackets, goldBrackets, ringOwner, visualKings, ourIsOrange, colorVotes)
 
             // เริ่มกระดานใหม่ (หรือสลับสีในเกม 2): ยืนยันฝั่งจากแถวบ้านทันทีในเฟรมแรกไม่ต้องรอ STABLE_MS
@@ -495,7 +500,7 @@ class PieceSideClassifier(
         if (now - mismatchSince >= MISMATCH_MS) dropPrototypes()
     }
 
-    /** ป้ายฝั่ง: ตรวจแย้งด้วยสีจากทิศเลขกระดาน (ทำงานแม้ confirmed) และหลักฐานตำแหน่งเมื่อยังไม่ confirmed */
+    /** ป้ายฝั่ง: กรอบเขียวแย้งได้ทุกสกินแม้ confirmed; ส่วน gold/colorVotes/row ทำงานเฉพาะเมื่อยังไม่ confirmed */
     private fun checkVeto(
         clean: List<Int>,
         feats: Array<FloatArray?>,
@@ -504,11 +509,46 @@ class PieceSideClassifier(
     ) {
         fun sideAt(k: Int): Int? = feats[k]?.let { sideOf(it) }
 
-        // 0) ourIsOrange + colorVotes Veto: ทำงานได้แม้ confirmed == true เพื่อกันค้างสีเก่าเมื่อสลับสีในเกม 2
+        // 0) กรอบเขียว (ev.green) อยู่เหนือ if (confirmed) return: ไม่ผูกสีสกิน ทำงานได้แม้ confirmed == true
+        val marked = clean.filter { it in ev.green }
+        if (marked.isNotEmpty()) {
+            if (marked.any { sideAt(it) == MINE }) {
+                vetoSince = 0L
+                vetoHits = 0
+                return
+            }
+            if (vetoSince == 0L) vetoSince = now
+            vetoHits++
+            if (vetoHits >= 2 && now - vetoSince >= VETO_MS) {
+                mine = opp.also { opp = mine }
+                mineKing = oppKing.also { oppKing = mineKing }
+                flipped = true
+                vetoSince = 0L
+                vetoHits = 0
+            }
+            return
+        }
+
+        // คง if (confirmed) return ก่อน gold และ colorVotes เพื่อไม่ให้สกินโทนอุ่นที่ยืนยันจากแถวบ้านแล้วโดนสลับฝั่ง
+        if (confirmed) return
+
+        var evidence = false
+        var contradiction = false
+
+        // 1) กรอบทอง + วงแหวนเจ้าของตา
+        if (ev.ringOwner != 0) {
+            val gold = clean.filter { it in ev.gold }
+            if (gold.isNotEmpty()) {
+                evidence = true
+                val want = if (ev.ringOwner == OPP) MINE else OPP
+                if (gold.none { sideAt(it) == want }) contradiction = true
+            }
+        }
+
+        // 2) ourIsOrange + colorVotes Veto (เมื่อยังไม่ confirmed เช่น หลังสลับฝั่งเกม 2 หรือเปิดกลาง/ปลายเกม)
         val orange = ev.ourIsOrange
         val votes = ev.colorVotes
-        var colorAgreed = false
-        if (orange != null && votes != null) {
+        if (!evidence && orange != null && votes != null) {
             var mineVote = 0
             var oppVote = 0
             for (k in clean) {
@@ -518,50 +558,13 @@ class PieceSideClassifier(
             }
             val oppositeSides = (mineVote > 0 && oppVote < 0) || (mineVote < 0 && oppVote > 0)
             if (oppositeSides && kotlin.math.abs(mineVote - oppVote) >= 2) {
-                val mineIsOrange = mineVote > oppVote
-                if (mineIsOrange != orange) {
-                    if (vetoSince == 0L) vetoSince = now
-                    vetoHits++
-                    if (vetoHits >= 2 && now - vetoSince >= VETO_MS) {
-                        mine = opp.also { opp = mine }
-                        mineKing = oppKing.also { oppKing = mineKing }
-                        flipped = true
-                        vetoSince = 0L
-                        vetoHits = 0
-                    }
-                    return
-                }
-                colorAgreed = true
-            }
-        }
-        if (confirmed) {
-            if (colorAgreed) {
-                vetoSince = 0L
-                vetoHits = 0
-            }
-            return
-        }
-
-        var evidence = false
-        var contradiction = false
-
-        val marked = clean.filter { it in ev.green }
-        if (marked.isNotEmpty()) {
-            evidence = true
-            if (marked.none { sideAt(it) == MINE }) contradiction = true
-        }
-        if (!evidence && ev.ringOwner != 0) {
-            val gold = clean.filter { it in ev.gold }
-            if (gold.isNotEmpty()) {
                 evidence = true
-                val want = if (ev.ringOwner == OPP) MINE else OPP
-                if (gold.none { sideAt(it) == want }) contradiction = true
+                val mineIsOrange = mineVote > oppVote
+                if (mineIsOrange != orange) contradiction = true
             }
         }
-        if (!evidence && colorAgreed) {
-            evidence = true
-        }
-        // ห้ามใช้ bottomMen/topMen (row 0/7) สั่งสลับฝั่งเมื่อเข้ากลาง/ปลายกระดาน (clean.size <= 12)
+
+        // 3) ห้ามใช้ bottomMen/topMen (row 0/7) สั่งสลับฝั่งเมื่อเข้ากลาง/ปลายกระดาน (clean.size <= 12)
         if (!evidence && clean.size > 12) {
             val bottomMen = clean.filter { it / 8 == 7 && it !in ev.visualKings }
             val topMen = clean.filter { it / 8 == 0 && it !in ev.visualKings }
