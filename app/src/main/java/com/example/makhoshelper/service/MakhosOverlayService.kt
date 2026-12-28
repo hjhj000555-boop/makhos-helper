@@ -188,6 +188,10 @@ class MakhosOverlayService : AccessibilityService() {
     private val myKingVotes = HashMap<Int, Long>()
     private val myKingVoteStreak = HashMap<Int, Int>()
     private val myKingNonVisualStreak = HashMap<Int, Int>()
+
+    /** ช่องที่เฟรมล่าสุดเห็น "ลายเบี้ยมาตรฐาน" ชัดเจน (หลักฐานว่าไม่ใช่ฮอส) */
+    private val manArtCells = HashSet<Int>()
+    private var lastCellHasManArt = false
     private var prevMyCoords: Set<Int>? = null
 
     private data class PickResult(
@@ -1850,7 +1854,7 @@ class MakhosOverlayService : AccessibilityService() {
 
     private fun isArrowMaskedCell(key: Int): Boolean {
         val arrowVisible = lastDrawnKey != null || SystemClock.uptimeMillis() < arrowGhostUntilMs
-        return arrowVisible && (activeArrowRoles[key] ?: 0) != 0
+        return arrowVisible && (activeArrowRoles[key] ?: 0) >= 2
     }
 
     private fun boardsEqualGrid(a: Array<IntArray>, b: Array<IntArray>): Boolean {
@@ -2144,6 +2148,42 @@ class MakhosOverlayService : AccessibilityService() {
         prevOppCoords = null
     }
 
+    /**
+     * ปลดฮอสปลอมกลางกระดาน (สะสมครบ 4 เฟรม):
+     *  - เห็นลายเบี้ยมาตรฐานชัด: ปลดได้แม้เป็น proven
+     *  - ช่องไม่มีลูกศรทับ, ยังไม่ proven และไม่เห็นลายฮอส: ปลดตามกติกาเดิม
+     * ช่องใต้ลูกศรที่อ่านไม่ชัดจะคงสถานะไว้ ฮอสจริงจึงไม่หลุด
+     */
+    private fun demoteFakeKings(
+        board: Array<IntArray>,
+        cur: Set<Int>,
+        kingCode: Int,
+        promoRow: Int,
+        kings: MutableSet<Int>,
+        proven: MutableSet<Int>,
+        streak: HashMap<Int, Int>
+    ) {
+        streak.keys.retainAll(cur)
+        for (k in cur) {
+            if (k !in kings || k / 8 == promoRow || board[k / 8][k % 8] == kingCode) {
+                streak.remove(k)
+                continue
+            }
+            if (isArrowMaskedCell(k)) continue
+            val noArrow = (activeArrowRoles[k] ?: 0) == 0 ||
+                (lastDrawnKey == null && SystemClock.uptimeMillis() >= arrowGhostUntilMs)
+            if (k !in manArtCells && !(noArrow && k !in proven)) continue
+            val miss = (streak[k] ?: 0) + 1
+            if (miss >= 4) {
+                kings.remove(k)
+                proven.remove(k)
+                streak.remove(k)
+            } else {
+                streak[k] = miss
+            }
+        }
+    }
+
     private fun applyOpponentKingTracking(board: Array<IntArray>, prevMyCount: Int? = prevMyCoords?.size) {
         val cur = HashSet<Int>()
         val visualKings = HashSet<Int>()
@@ -2171,36 +2211,27 @@ class MakhosOverlayService : AccessibilityService() {
             // Rule-First: never promote mid-board pieces visually when tracked from start of game
             oppKingVotes.clear()
             oppKingVoteStreak.clear()
-            oppKingNonVisualStreak.clear()
             oppKingCoords.retainAll(oppProvenKingCoords)
         } else {
             // True cold-start only: require >= 3 consecutive frames before visual promotion (no 1-frame coldSeed)
             val nowVote = SystemClock.uptimeMillis()
             oppKingVotes.keys.retainAll(visualKings)
             oppKingVoteStreak.keys.retainAll(cur)
-            oppKingNonVisualStreak.keys.retainAll(cur)
             for (k in cur) {
                 if (k in visualKings) {
                     if (k !in oppKingVotes) oppKingVotes[k] = nowVote
                     val st = (oppKingVoteStreak[k] ?: 0) + 1
                     oppKingVoteStreak[k] = st
-                    oppKingNonVisualStreak.remove(k)
                     if (st >= 3) oppKingCoords.add(k)
                 } else {
                     oppKingVoteStreak.remove(k)
-                    if (k in oppKingCoords && k !in oppProvenKingCoords && k / 8 != 7 && !isArrowMaskedCell(k)) {
-                        val miss = (oppKingNonVisualStreak[k] ?: 0) + 1
-                        oppKingNonVisualStreak[k] = miss
-                        if (miss >= 4) {
-                            oppKingCoords.remove(k)
-                            oppKingNonVisualStreak.remove(k)
-                        }
-                    } else {
-                        oppKingNonVisualStreak.remove(k)
-                    }
                 }
             }
         }
+        demoteFakeKings(
+            board, cur, MakhosEngine.O_KING, 7,
+            oppKingCoords, oppProvenKingCoords, oppKingNonVisualStreak
+        )
         for (k in cur) {
             board[k / 8][k % 8] = if (oppKingCoords.contains(k)) MakhosEngine.O_KING else MakhosEngine.O_MAN
         }
@@ -2233,36 +2264,27 @@ class MakhosOverlayService : AccessibilityService() {
             // Rule-First: never promote mid-board pieces visually when tracked from start of game
             myKingVotes.clear()
             myKingVoteStreak.clear()
-            myKingNonVisualStreak.clear()
             myKingCoords.retainAll(myProvenKingCoords)
         } else {
             // True cold-start only: require >= 3 consecutive frames before visual promotion (no 1-frame coldSeed)
             val nowVote = SystemClock.uptimeMillis()
             myKingVotes.keys.retainAll(visualKings)
             myKingVoteStreak.keys.retainAll(cur)
-            myKingNonVisualStreak.keys.retainAll(cur)
             for (k in cur) {
                 if (k in visualKings) {
                     if (k !in myKingVotes) myKingVotes[k] = nowVote
                     val st = (myKingVoteStreak[k] ?: 0) + 1
                     myKingVoteStreak[k] = st
-                    myKingNonVisualStreak.remove(k)
                     if (st >= 3) myKingCoords.add(k)
                 } else {
                     myKingVoteStreak.remove(k)
-                    if (k in myKingCoords && k !in myProvenKingCoords && k / 8 != 0 && !isArrowMaskedCell(k)) {
-                        val miss = (myKingNonVisualStreak[k] ?: 0) + 1
-                        myKingNonVisualStreak[k] = miss
-                        if (miss >= 4) {
-                            myKingCoords.remove(k)
-                            myKingNonVisualStreak.remove(k)
-                        }
-                    } else {
-                        myKingNonVisualStreak.remove(k)
-                    }
                 }
             }
         }
+        demoteFakeKings(
+            board, cur, MakhosEngine.P_KING, 0,
+            myKingCoords, myProvenKingCoords, myKingNonVisualStreak
+        )
         for (k in cur) {
             board[k / 8][k % 8] = if (myKingCoords.contains(k)) MakhosEngine.P_KING else MakhosEngine.P_MAN
         }
@@ -2419,6 +2441,7 @@ class MakhosOverlayService : AccessibilityService() {
         val visualKings = HashSet<Int>()
         val colorVotes = IntArray(64)
         val arrowVisible = lastDrawnKey != null || SystemClock.uptimeMillis() < arrowGhostUntilMs
+        if (!readOnly) manArtCells.clear()
         for (r in 0..7) {
             val bg = if (r <= 3) topBg else botBg
             for (c in 0..7) {
@@ -2433,6 +2456,7 @@ class MakhosOverlayService : AccessibilityService() {
                 val code = classifyCell(bitmap, cellX, cellY, cellW, cellH, bg, role, arrowVisible) { sides.looksKnown(feature()) }
                 if (code == MakhosEngine.EMPTY) continue
                 board[r][c] = code
+                if (!readOnly && lastCellHasManArt) manArtCells.add(k)
                 occ.add(k)
                 feats[k] = feature()
                 if (code == MakhosEngine.O_KING) visualKings.add(k)
@@ -3022,6 +3046,12 @@ class MakhosOverlayService : AccessibilityService() {
         var totalG = 0f
         var totalB = 0f
         var filledCount = 0
+        // ช่องเริ่มต้นลูกศร: ตัดวงกลม + โคนก้าน (รวมเงาดำ) ออกตามตำแหน่ง ให้ตรงกับขนาดใน onDraw
+        val centerX = cellX + cellW * 0.5f
+        val centerY = cellY + cellH * 0.5f
+        val ringR = cellW * 0.38f
+        val ringHalf = (max(4f, cellW * 0.072f) + 4f) * 0.5f
+        val shaftHalf = (max(6f, cellW * 0.12f) + 6f) * 0.5f
         for (gy in 0 until 8) {
             val py0 = (y0 + spanH * gy / 8f).toInt().coerceIn(0, bmp.height - 1)
             val py1 = (y0 + spanH * (gy + 1) / 8f).toInt().coerceIn(py0 + 1, bmp.height)
@@ -3043,7 +3073,17 @@ class MakhosOverlayService : AccessibilityService() {
                         val g = Color.green(p)
                         val b = Color.blue(p)
                         val nearShaft = if (arrowRole >= 2) isNearArrowShaft(xx, yy, cellX, cellY, cellW, cellH, arrowRole) else false
-                        val skipPx = skipOverlay && (isOverlayArrowPixel(r, g, b) || isArrowShaftArtifact(r, g, b, bg, nearShaft))
+                        val onStartMark = if (arrowRole == 1) {
+                            val dx = xx + 0.5f - centerX
+                            val dy = yy + 0.5f - centerY
+                            val d = sqrt(dx * dx + dy * dy)
+                            abs(d - ringR) <= ringHalf ||
+                                (d > ringR && abs(abs(dx) - abs(dy)) * 0.7071f <= shaftHalf)
+                        } else {
+                            false
+                        }
+                        val skipPx = onStartMark ||
+                            (skipOverlay && (isOverlayArrowPixel(r, g, b) || isArrowShaftArtifact(r, g, b, bg, nearShaft)))
                         if (!skipPx) {
                             sr += r
                             sg += g
@@ -3332,13 +3372,20 @@ class MakhosOverlayService : AccessibilityService() {
         // White piece detection immune to <10s red low-time warning flash via NCC template matching
         val isDefaultWhite = (whitePct >= 3.5f && (tealPct < 2.0f || orangePct < 4.0f) && centerSatAvg < 28.0) ||
             (maxW >= 0.72f && maxW > maxO + 0.03f && (tealPct < 2.0f || orangePct < 4.0f))
-        val isOrangeKing = sOK >= 0.72f && sOK > sOM + 0.10f
+        // T_OK กับ T_OM คล้ายกันเอง (NCC 0.88) ฮอสตรง template 100% ต่างกันแค่ ~0.12 จึงห้ามตั้งส่วนต่างสูงกว่านั้น
+        val isOrangeKing = sOK >= 0.78f && sOK > sOM + 0.06f
         val isWhiteKing = sWK >= 0.72f && sWK > sWM + 0.14f
-        // คืนแค่ "มีหมาก + ลายฮอสเฉพาะสกินมาตรฐาน" ส่วนสกินฝาหมากอื่นทั้งหมดใช้กฎหมากฮอส (แถวเข้าฮอส/การเดินฮอส)
-        // เพื่อไม่ให้ลายฝาแบบไม่สมมาตร (เช่น หยินหยาง ทอง หรือโลโก้) หลอนเป็นฮอส
+        // คืนแค่ "มีหมาก + ลายฮอสเฉพาะสกินมาตรฐาน" (และห้ามทายฮอสเมื่อก้านลูกศรพาดทับ arrowRole >= 2)
+        // ส่วนสกินฝาหมากอื่นทั้งหมดใช้กฎหมากฮอส (แถวเข้าฮอส/การเดินฮอส) เพื่อไม่ให้ลายฝาหลอนเป็นฮอส
         val templateKing = when {
+            arrowRole >= 2 -> false
             isDefaultOrange && !isDefaultWhite -> isOrangeKing
             isDefaultWhite && !isDefaultOrange -> isWhiteKing
+            else -> false
+        }
+        lastCellHasManArt = arrowRole < 2 && when {
+            isDefaultOrange && !isDefaultWhite -> sOM >= 0.70f && sOM > sOK + 0.05f
+            isDefaultWhite && !isDefaultOrange -> sWM >= 0.70f && sWM > sWK + 0.14f
             else -> false
         }
         return if (templateKing) MakhosEngine.O_KING else MakhosEngine.O_MAN
