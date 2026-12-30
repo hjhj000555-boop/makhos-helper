@@ -22,7 +22,13 @@ object FreedUciEngine {
     private const val EOF_SENTINEL = "__FREED_EOF__"
     private const val INTERRUPTED_SENTINEL = "__FREED_INTERRUPTED__"
     private const val SEARCH_CACHE_MAX = 32
+    private const val PONDER_CACHE_MAX = 16
     private const val NNUE_FILE_NAME = "freed_v3_0d8f04a8.mknnue"
+
+    private data class PonderEntry(
+        val result: SearchResult,
+        val budgetMs: Long
+    )
 
     data class SearchResult(
         val move: MakhosEngine.Move,
@@ -45,7 +51,7 @@ object FreedUciEngine {
     @Volatile private var activeIsPlayerTurn = false
     @Volatile private var pendingNewGame = false
     @Volatile private var ttDirty = false
-    private var playerSearchCount = 0
+    private val playerSearchCount = AtomicInteger(0)
 
     // Legal-move history tracker for repetition & 80-ply draw-clock awareness
     private val historyLock = Any()
@@ -76,6 +82,10 @@ object FreedUciEngine {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SearchResult>?): Boolean =
             size > SEARCH_CACHE_MAX
     }
+    private val ponderCache = object : LinkedHashMap<String, PonderEntry>(PONDER_CACHE_MAX + 4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PonderEntry>?): Boolean =
+            size > PONDER_CACHE_MAX
+    }
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -93,8 +103,32 @@ object FreedUciEngine {
         searchCache[key] = value
     }
 
+    private fun getPonderCachedResult(fen: String, mode: String, minBudgetMs: Long): SearchResult? =
+        synchronized(searchCache) {
+            val entry = ponderCache["$fen|$mode"]
+            if (entry == null) {
+                null
+            } else {
+                val ok = entry.result.isForcedWin ||
+                    entry.result.isTbHit ||
+                    entry.result.isBookHit ||
+                    entry.budgetMs >= (minBudgetMs * 7L) / 10L
+                if (ok) entry.result else null
+            }
+        }
+
+    private fun putPonderCachedResult(fen: String, mode: String, entry: PonderEntry) =
+        synchronized(searchCache) {
+            val key = "$fen|$mode"
+            val existing = ponderCache[key]
+            if (existing == null || entry.budgetMs >= existing.budgetMs || entry.result.isForcedWin || entry.result.isTbHit) {
+                ponderCache[key] = entry
+            }
+        }
+
     private fun clearSearchCache() = synchronized(searchCache) {
         searchCache.clear()
+        ponderCache.clear()
     }
 
     fun stopSearch() {
@@ -111,7 +145,7 @@ object FreedUciEngine {
      */
     fun abortPonderAsync() {
         synchronized(reqLock) {
-            if (playerSearchCount > 0) return
+            if (playerSearchCount.get() > 0) return
             val isPonderKey = latestKey?.startsWith("PONDER|") == true
             if (!isPonderKey && !(searching && !activeIsPlayerTurn)) return
             latestKey = null
@@ -135,9 +169,26 @@ object FreedUciEngine {
         } catch (_: Exception) { }
     }
 
+    @Volatile private var bootStartedAtMs = 0L
+    @Volatile private var skipExternalTb = false
+    @Volatile private var activeTbTag = "TB5"
+
+    fun isBooting(): Boolean {
+        val t = bootStartedAtMs
+        return t > 0L && SystemClock.elapsedRealtime() - t < 25_000L
+    }
+
+    fun getActiveTbTag(): String = activeTbTag
+
     @Synchronized
     fun warmup(): Boolean {
-        return ensureStarted()
+        if (isReady()) return true
+        bootStartedAtMs = SystemClock.elapsedRealtime()
+        return try {
+            ensureStarted()
+        } finally {
+            bootStartedAtMs = 0L
+        }
     }
 
     private fun appLastUpdateTime(ctx: Context): Long {
@@ -194,8 +245,11 @@ object FreedUciEngine {
         if (!pendingNewGame) return true
         q.clear()
         send(w, "ucinewgame")
+        if (options.contains("BookSeed")) {
+            setOpt(w, "BookSeed", nextBookSeed().toString())
+        }
         send(w, "isready")
-        val deadline = SystemClock.elapsedRealtime() + 2000L
+        val deadline = SystemClock.elapsedRealtime() + 4000L
         while (SystemClock.elapsedRealtime() < deadline) {
             val line = pollLine(q, deadline) ?: break
             if (line.trim() == "readyok") {
@@ -234,7 +288,13 @@ object FreedUciEngine {
             "safe", "sharp", "sharp-varied" -> mode
             else -> "sharp"
         }
-        currentBookMode = clean
+        if (clean != currentBookMode) {
+            currentBookMode = clean
+            abortPonderAsync()
+            synchronized(searchCache) {
+                ponderCache.clear()
+            }
+        }
     }
 
     fun shutdown() {
@@ -372,7 +432,24 @@ object FreedUciEngine {
         }
     }
 
+    private fun nextBookSeed(): Int {
+        val mixed = System.nanoTime() xor (SystemClock.elapsedRealtime() shl 17)
+        val seed = (mixed xor (mixed ushr 32)).toInt() and 0x7FFFFFFF
+        return if (seed == 0) 1 else seed
+    }
+
     private fun extractTbDirIfPresent(ctx: Context): Pair<File, String>? {
+        // Optional external Clockless TB2-TB6 directory (no APK bloat if absent)
+        try {
+            val extRoot = ctx.getExternalFilesDir(null)
+            if (extRoot != null && !skipExternalTb) {
+                val extTb6 = File(extRoot, "tb6")
+                val cnt6 = extTb6.listFiles { f -> f.isFile && f.name.startsWith("tbc_") && f.name.endsWith(".bin") }?.size ?: 0
+                if (cnt6 >= 80) {
+                    return extTb6 to "TB6"
+                }
+            }
+        } catch (_: Exception) { }
         val tb5 = extractZipTb(ctx, "freed_tb5.dat", "tb5", ".tb5_v1_ready", 35)
         if (tb5 != null) {
             try { File(ctx.filesDir, "tb4").deleteRecursively() } catch (_: Exception) { }
@@ -455,7 +532,7 @@ object FreedUciEngine {
                 }
             }
             if (!gotUciOk) {
-                lastStartFailAtMs = SystemClock.elapsedRealtime()
+                lastStartFailAtMs = if (Thread.currentThread().isInterrupted) 0L else SystemClock.elapsedRealtime()
                 lastStatusSummary = "Freed V3 ไม่ตอบ uciok (ใช้เอนจินสำรอง)"
                 shutdownLocked()
                 return false
@@ -484,6 +561,9 @@ object FreedUciEngine {
                 val initMode = currentBookMode
                 setOpt(w, "BookFile", bookFile.absolutePath)
                 setOpt(w, "BookMode", initMode)
+                if (options.contains("BookSeed")) {
+                    setOpt(w, "BookSeed", nextBookSeed().toString())
+                }
                 setOpt(w, "OwnBook", "true")
                 appliedBookMode = initMode
             } else {
@@ -496,6 +576,7 @@ object FreedUciEngine {
             send(w, "isready")
             var gotReady = false
             var tbVerifiedReady = false
+            var verifiedTbMax = 0
             var nnueVerified = !nnueRequired
             var nnueFailed = false
             val readyDeadline = SystemClock.elapsedRealtime() + 25000L
@@ -504,6 +585,11 @@ object FreedUciEngine {
                 val trimmed = line.trim()
                 if (trimmed.contains("clockless TB") && trimmed.contains("ready")) {
                     tbVerifiedReady = true
+                    verifiedTbMax = when {
+                        trimmed.contains("TB2-6") -> 6
+                        trimmed.contains("TB2-5") -> 5
+                        else -> 0
+                    }
                 }
                 if (trimmed.contains("nnue loaded")) {
                     nnueVerified = true
@@ -515,8 +601,14 @@ object FreedUciEngine {
                     break
                 }
             }
+            if (tbInfo?.second == "TB6" && (!gotReady || !tbVerifiedReady) && !Thread.currentThread().isInterrupted) {
+                Log.w(TAG, "External TB6 failed to load; falling back to bundled TB5")
+                skipExternalTb = true
+                shutdownLocked()
+                return ensureStarted()
+            }
             if (!gotReady) {
-                lastStartFailAtMs = SystemClock.elapsedRealtime()
+                lastStartFailAtMs = if (Thread.currentThread().isInterrupted) 0L else SystemClock.elapsedRealtime()
                 lastStatusSummary = "Freed V3 ไม่ตอบ readyok (ใช้เอนจินสำรอง)"
                 shutdownLocked()
                 return false
@@ -538,15 +630,24 @@ object FreedUciEngine {
             tags.add("NNUE")
             if (bookEnabled) tags.add("Book")
             if (tbVerifiedReady && tbInfo != null) {
-                tags.add(tbInfo.second)
-            } else if (tbInfo != null && options.contains("ClocklessTbDir")) {
-                Log.w(TAG, "Clockless TB not verified ready: ${tbInfo.first.absolutePath}")
+                val realTbTag = when (verifiedTbMax) {
+                    6 -> "TB6"
+                    5 -> "TB5"
+                    else -> tbInfo.second
+                }
+                activeTbTag = realTbTag
+                tags.add(realTbTag)
+            } else {
+                activeTbTag = "TB"
+                if (tbInfo != null && options.contains("ClocklessTbDir")) {
+                    Log.w(TAG, "Clockless TB not verified ready: ${tbInfo.first.absolutePath}")
+                }
             }
             lastStatusSummary = "Freed V3 พร้อม (${tags.joinToString(" · ")})"
             Log.i(TAG, lastStatusSummary)
             true
         } catch (e: Exception) {
-            lastStartFailAtMs = SystemClock.elapsedRealtime()
+            lastStartFailAtMs = if (Thread.currentThread().isInterrupted) 0L else SystemClock.elapsedRealtime()
             lastStatusSummary = "Freed V3 เริ่มไม่สำเร็จ (ใช้เอนจินสำรอง)"
             Log.e(TAG, "Failed to start Freed UCI", e)
             shutdownLocked()
@@ -559,8 +660,12 @@ object FreedUciEngine {
             val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val mi = ActivityManager.MemoryInfo()
             am?.getMemoryInfo(mi)
-            // 128 MB is optimal for 4T blitz games on 4–8+ GB RAM: fast ucinewgame (<15ms) and zero THP compaction stalls
-            if (mi.totalMem >= 3_200_000_000L) 128 else 64
+            // 256 MB on 8 GB+ RAM (doubles TT retention for deep Ponder + 6-8 piece endgames), 128 MB on 4-6 GB RAM, 64 MB below
+            when {
+                mi.totalMem >= 6_500_000_000L -> 256
+                mi.totalMem >= 3_200_000_000L -> 128
+                else -> 64
+            }
         } catch (_: Exception) {
             64
         }
@@ -837,9 +942,11 @@ object FreedUciEngine {
     }
 
     /**
-     * Background opponent-turn pondering: records our just-played move into legal-move history
-     * and pre-warms Freed's Hash table. Never interrupts an active player search and yields
-     * immediately when searchBestMove() starts on our turn.
+     * Two-stage background PV-Ponder during the opponent's turn:
+     * 1) Predicts the opponent's strongest reply (skipped if opponent has a single forced move).
+     * 2) Pre-computes our exact counter-move on the predicted board and caches it in [ponderCache]
+     *    so [searchBestMove] returns in <1ms if the opponent plays the predicted reply.
+     * Never interrupts an active player search and yields immediately via [abortPonderAsync].
      */
     fun ponderPosition(board: Array<IntArray>, moveTimeMs: Long = 2500L) {
         if (!isReady()) return
@@ -849,10 +956,11 @@ object FreedUciEngine {
         val posState = syncAndBuildPosition(snap, isPlayerTurn = false, currentFen = fen)
         val legalMoves = generateLegalMoves(snap, isPlayer = false)
         if (legalMoves.isEmpty()) return
+        val mode = currentBookMode
 
-        val ponderKey = "PONDER|$fen|$moveTimeMs"
+        val ponderKey = "PONDER|$fen|$mode|$moveTimeMs"
         val id = synchronized(reqLock) {
-            if (playerSearchCount > 0 || (searching && activeIsPlayerTurn)) return
+            if (playerSearchCount.get() > 0 || (searching && activeIsPlayerTurn)) return
             if (ponderKey == latestKey) return
             latestKey = ponderKey
             latestReq.incrementAndGet().also { stopSearchInternal() }
@@ -860,7 +968,58 @@ object FreedUciEngine {
 
         synchronized(this) {
             if (id != latestReq.get() || !isReady()) return
-            runSearchOnce(snap, isPlayerTurn = false, moveTimeMs = moveTimeMs, reqId = id, fen = fen, positionCmd = posState.positionCmd, mode = currentBookMode, legalMoves = legalMoves)
+            val oppBestMove: MakhosEngine.Move?
+            val stage2Ms: Long
+            if (legalMoves.size == 1) {
+                oppBestMove = legalMoves[0]
+                stage2Ms = moveTimeMs
+            } else {
+                val stage1Ms = (moveTimeMs / 4L).coerceIn(300L, 700L).coerceAtMost(moveTimeMs)
+                stage2Ms = (moveTimeMs - stage1Ms).coerceAtLeast(0L)
+                val oppRes = runSearchOnce(
+                    board = snap,
+                    isPlayerTurn = false,
+                    moveTimeMs = stage1Ms,
+                    reqId = id,
+                    fen = fen,
+                    positionCmd = posState.positionCmd,
+                    mode = mode,
+                    legalMoves = legalMoves,
+                    isPonderSearch = true
+                )
+                oppBestMove = oppRes?.move
+            }
+
+            if (oppBestMove == null || stage2Ms < 250L || id != latestReq.get() || !isReady()) return
+            if (playerSearchCount.get() > 0) return
+
+            val predBoard = applyMove(snap, oppBestMove, isPlayerTurn = false)
+            val predFen = buildFen(predBoard, isPlayerTurn = true)
+            val predLegalMoves = generateLegalMoves(predBoard, isPlayer = true)
+            if (predLegalMoves.size <= 1) return
+            if (mode != "sharp-varied" && getPonderCachedResult(predFen, mode, stage2Ms) != null) return
+
+            val predPositionCmd = if (isQuietKingMove(snap, oppBestMove)) {
+                val uciOpp = formatUciMove(oppBestMove)
+                if (posState.positionCmd.contains(" moves ")) "${posState.positionCmd} $uciOpp"
+                else "${posState.positionCmd} moves $uciOpp"
+            } else {
+                "position fen $predFen"
+            }
+            val predRes = runSearchOnce(
+                board = predBoard,
+                isPlayerTurn = true,
+                moveTimeMs = stage2Ms,
+                reqId = id,
+                fen = predFen,
+                positionCmd = predPositionCmd,
+                mode = mode,
+                legalMoves = predLegalMoves,
+                isPonderSearch = true
+            )
+            if (predRes != null && id == latestReq.get() && mode != "sharp-varied" && !posState.historySensitive) {
+                putPonderCachedResult(predFen, mode, PonderEntry(result = predRes, budgetMs = stage2Ms))
+            }
         }
     }
 
@@ -875,7 +1034,7 @@ object FreedUciEngine {
 
         // Issue or deduplicate request ID up front so cache hits and forced moves also cancel stale searches
         val id = synchronized(reqLock) {
-            playerSearchCount++
+            playerSearchCount.incrementAndGet()
             if (cacheKey == latestKey) {
                 latestReq.get()
             } else {
@@ -894,6 +1053,12 @@ object FreedUciEngine {
 
             if (cacheable) {
                 getCachedResult(cacheKey)?.let { return it }
+                if (isPlayerTurn) {
+                    getPonderCachedResult(fen, mode, moveTimeMs)?.let { hit ->
+                        putCachedResult(cacheKey, hit)
+                        return hit
+                    }
+                }
             }
 
             if (!isReady()) {
@@ -906,6 +1071,15 @@ object FreedUciEngine {
                 if (cacheKey == doneKey && doneAtMs >= arrivedAtMs) return@synchronized doneResult
                 if (cacheable) {
                     getCachedResult(cacheKey)?.let { return@synchronized it }
+                    if (isPlayerTurn) {
+                        getPonderCachedResult(fen, mode, moveTimeMs)?.let { hit ->
+                            doneKey = cacheKey
+                            doneResult = hit
+                            doneAtMs = SystemClock.elapsedRealtime()
+                            putCachedResult(cacheKey, hit)
+                            return@synchronized hit
+                        }
+                    }
                 }
                 var result =
                     if (isReady()) {
@@ -935,12 +1109,10 @@ object FreedUciEngine {
                 valid
             }
         } finally {
-            synchronized(reqLock) {
-                if (playerSearchCount > 0) playerSearchCount--
-            }
+            playerSearchCount.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
         }
     }
-        private fun runSearchOnce(
+    private fun runSearchOnce(
         board: Array<IntArray>,
         isPlayerTurn: Boolean,
         moveTimeMs: Long,
@@ -948,7 +1120,8 @@ object FreedUciEngine {
         fen: String,
         positionCmd: String,
         mode: String,
-        legalMoves: List<MakhosEngine.Move>
+        legalMoves: List<MakhosEngine.Move>,
+        isPonderSearch: Boolean = false
     ): SearchResult? {
         if (!isReady()) return null
         val w = writer ?: return null
@@ -959,7 +1132,7 @@ object FreedUciEngine {
 
             // On Game 2 Move 1 (16-piece opening), Opening Book does not read TT; answer in <1ms first,
             // then flush ucinewgame cleanly in background right after this search finishes.
-            val deferNewGameForBook = pendingNewGame && isPlayerTurn &&
+            val deferNewGameForBook = pendingNewGame && isPlayerTurn && !isPonderSearch &&
                 countPieces(board) == 16 && options.contains("OwnBook")
             if (pendingNewGame && !deferNewGameForBook && !flushNewGameLocked(w, q)) {
                 shutdownLocked("Freed V3 กำลังรีสตาร์ต...")
@@ -973,7 +1146,7 @@ object FreedUciEngine {
 
             synchronized(w) {
                 activeSearchReq = reqId
-                activeIsPlayerTurn = isPlayerTurn
+                activeIsPlayerTurn = isPlayerTurn && !isPonderSearch
                 searching = true
                 w.write(positionCmd)
                 w.write("\ngo movetime ")
@@ -1237,9 +1410,10 @@ object FreedUciEngine {
             )
             val pieceCount = countPieces(board)
             val hasExactWdl = wdlOutcome == "WIN" || wdlOutcome == "DRAW" || wdlOutcome == "LOSS" || isForcedWin
+            val rootTbMax = if (activeTbTag == "TB6") 6 else 5
             val tbHit = !bookHit && (
-                (pieceCount <= 5 && (hasExactWdl || tbDecisive > 0L || maxDepthSeen <= 1)) ||
-                (pieceCount in 6..7 && hasExactWdl && tbDecisive > 0L)
+                (pieceCount <= rootTbMax && (hasExactWdl || tbDecisive > 0L || maxDepthSeen <= 1)) ||
+                (pieceCount <= rootTbMax + 2 && hasExactWdl && tbDecisive > 0L)
             )
             SearchResult(
                 move = move,
