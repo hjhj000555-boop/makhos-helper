@@ -47,11 +47,15 @@ class MakhosOverlayService : AccessibilityService() {
     private val mainExecutor = Executor { command -> mainHandler.post(command) }
     private val worker = Executors.newSingleThreadExecutor()
     private val ponderExecutor = Executors.newSingleThreadExecutor()
+    private val warmupExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "FreedWarmup").apply { isDaemon = true }
+    }
 
     private lateinit var audioManager: AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
     private var pendingSpeakRunnable: Runnable? = null
     private var pendingReleaseRunnable: Runnable? = null
+    private var pendingClearReadyPillRunnable: Runnable? = null
     private var activeUtteranceId: String? = null
 
     private var tts: TextToSpeech? = null
@@ -215,6 +219,13 @@ class MakhosOverlayService : AccessibilityService() {
                     MainActivity.KEY_MAKHOS_MODE,
                     MainActivity.MODE_FAST_WIN
                 ) ?: MainActivity.MODE_FAST_WIN
+                val bookMode = when (currentPlayMode) {
+                    MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
+                    MainActivity.MODE_FAST_WIN -> "sharp"
+                    MainActivity.MODE_BALANCED -> "safe"
+                    else -> "safe"
+                }
+                FreedUciEngine.setBookMode(bookMode)
                 lastSpokenKey = null
             }
             MainActivity.KEY_THINK_SPEED -> {
@@ -271,8 +282,8 @@ class MakhosOverlayService : AccessibilityService() {
         showStatusPill = prefs.getBoolean(MainActivity.KEY_SHOW_STATUS_PILL, true)
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         initTts()
-        // Pre-warm Freed V3 quietly so it is instant the moment user taps "เปิดตัวช่วย"
-        worker.execute { FreedUciEngine.warmup() }
+        // Pre-warm Freed V3 off the main worker thread so frame analysis never stalls on cold start
+        warmupExecutor.execute { FreedUciEngine.warmup() }
         syncAssistantState(prefs)
     }
 
@@ -418,18 +429,47 @@ class MakhosOverlayService : AccessibilityService() {
         }
         autoRunning = true
         announcedStart = isBettingMode()
-        worker.execute { resetAllState() }
         if (isBettingMode()) {
             ensureOverlayAttached()
         }
         worker.execute {
-            FreedUciEngine.warmup()
-            val summary = FreedUciEngine.getStatusSummary()
-            if (isBettingMode()) {
-                val fpsTag = if (ScreenCaptureService.isRunning) "30 FPS" else "1 FPS"
-                showToast("โหมดมหากษัตริย์ ($fpsTag) • $summary")
-            } else {
-                showToast(summary)
+            resetAllState()
+            if (!FreedUciEngine.isReady()) {
+                mainHandler.post {
+                    if (autoRunning) {
+                        arrowOverlayView?.setStatusOnly("LOADING...", alert = false, pill = showStatusPill)
+                    }
+                }
+            }
+            warmupExecutor.execute {
+                val ok = FreedUciEngine.warmup()
+                val summary = FreedUciEngine.getStatusSummary()
+                mainHandler.post {
+                    if (autoRunning) {
+                        val readyLabel = if (ok) {
+                            when {
+                                summary.contains("TB6") -> "TB6 READY"
+                                summary.contains("TB5") -> "TB5 READY"
+                                else -> "READY"
+                            }
+                        } else {
+                            "FALLBACK"
+                        }
+                        arrowOverlayView?.setStatusOnly(readyLabel, alert = !ok, pill = showStatusPill)
+                        pendingClearReadyPillRunnable?.let { mainHandler.removeCallbacks(it) }
+                        val clearTask = Runnable {
+                            arrowOverlayView?.clearStatusIfNoArrow()
+                        }
+                        pendingClearReadyPillRunnable = clearTask
+                        mainHandler.postDelayed(clearTask, 2000L)
+                    }
+                }
+                if (isBettingMode()) {
+                    val fpsTag = if (ScreenCaptureService.isRunning) "30 FPS" else "1 FPS"
+                    showToast("โหมดมหากษัตริย์ ($fpsTag) • $summary")
+                } else {
+                    showToast(summary)
+                }
             }
         }
         if (!isBettingMode() && ttsReady) {
@@ -448,6 +488,8 @@ class MakhosOverlayService : AccessibilityService() {
         mainHandler.removeCallbacks(pollRunnable)
         pendingSpeakRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingClearReadyPillRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingClearReadyPillRunnable = null
         try { tts?.stop() } catch (_: Exception) { }
         releaseAudioFocusNow()
         clearOverlayArrow()
@@ -529,6 +571,7 @@ class MakhosOverlayService : AccessibilityService() {
         myKingMissingStreak.clear()
         oppKingMissingStreak.clear()
         pendingPonder.set(null)
+        FreedUciEngine.newGame()
         pixelFrame.clear()
         frameBuf?.let { if (!it.isRecycled) it.recycle() }
         frameBuf = null
@@ -1695,6 +1738,7 @@ class MakhosOverlayService : AccessibilityService() {
 
         // Forced single legal moves also route through FreedUciEngine (returns instantly with 0 UCI pipe overhead
         // while keeping legal-move history intact for repetition & 80-ply draw tracking)
+        if (FreedUciEngine.isBooting()) return
         val pick = selectMoveByPlayMode(board) ?: return
         if (!autoRunning) return
         if (isBettingMode() && ScreenCaptureService.isRunning) {
@@ -1827,7 +1871,11 @@ class MakhosOverlayService : AccessibilityService() {
         // Runs off the capture thread in ALL modes (coalesced to at most 1 pending task),
         // records our played move into legal-move history, and pre-warms Freed's 128 MB Hash table.
         val snap = Array(8) { board[it].copyOf() }
-        val ponderMs = if (isBettingMode()) 1200L else 2500L
+        val ponderMs = when (currentThinkSpeed) {
+            MainActivity.SPEED_BETTING -> if (curPieceCount in 6..8) 3500L else 2200L
+            MainActivity.SPEED_MAX -> 4500L
+            else -> if (curPieceCount in 6..8) 3500L else 3000L
+        }
         val gen = boardGen.get()
         FreedUciEngine.abortPonderAsync()
         submitPonder(Runnable {
@@ -2297,32 +2345,34 @@ class MakhosOverlayService : AccessibilityService() {
         // with zero shallow Kotlin overrides, differing cleanly by Freed's native BookMode:
         val bookMode = when (currentPlayMode) {
             MainActivity.MODE_COMBO_TRAP -> "sharp-varied"
+            MainActivity.MODE_FAST_WIN -> "sharp"
             MainActivity.MODE_BALANCED -> "safe"
-            else -> "safe"
+            else -> "sharp"
         }
         FreedUciEngine.setBookMode(bookMode)
 
-        // Tuned for maximum strength with pre-warmed 128 MB Hash from background opponent-turn pondering.
-        // 6–7 piece endgames exceed TB5 and are tactically critical, so they receive >= midgame budget.
+        // Tuned for maximum strength with pre-warmed 256 MB Hash (8 GB RAM) from deeper opponent-turn pondering.
+        // 6–7 piece endgames sit just above TB5 and are tactically decisive, so they receive top search budget.
         val timeMs = when (currentThinkSpeed) {
-            // Adaptive Time Management: spend time only where the position is critical
+            // Adaptive Time Management: spend time where the position is decisive
             MainActivity.SPEED_BETTING -> when {
-                pieceCount <= 5 -> 180L   // TB5 Clockless solves at root in <5ms
-                pieceCount >= 15 && myKingCoords.isEmpty() && oppKingCoords.isEmpty() -> 240L // Opening Book <1ms; fast out-of-book reply
+                pieceCount <= 5 -> 180L   // TB5/TB6 Clockless solves at root in <5ms
+                pieceCount >= 15 && myKingCoords.isEmpty() && oppKingCoords.isEmpty() -> 220L // Opening Book <1ms; sharp out-of-book reply
                 wasForcedWin || (hasLastEval && lastEvalCp >= 1200) -> 200L // dominating / proven win
-                pieceCount in 6..7 || (hasLastEval && lastEvalCp in -350..250) -> 750L // beyond TB5 / close: deep 4T search (<1.3s total)
-                hasLastEval && lastEvalCp < -350 -> 620L // losing: search for swindles
-                else -> 450L              // crisp midgame search with warm 128 MB TT (~0.55s total)
+                pieceCount in 6..7 -> 950L // critical 6-7 piece endgame beyond TB5: deep 4T + warm 256 MB TT
+                hasLastEval && lastEvalCp in -350..250 -> 800L // sharp/equal midgame: push deeper to outplay humans
+                hasLastEval && lastEvalCp < -350 -> 700L // losing: search deeply for defensive/swindle resources
+                else -> 500L              // crisp midgame search with warm 256 MB TT
             }
             MainActivity.SPEED_MAX -> when {
-                pieceCount <= 5 -> 550L   // TB5 solves instantly
-                pieceCount <= 7 -> 1850L  // 6–7 pieces gets full deep search
-                else -> 1700L             // Deep 20-25+ ply search
+                pieceCount <= 5 -> 500L   // TB5/TB6 solves instantly
+                pieceCount <= 7 -> 2600L  // 6–7 pieces max-depth 26-32+ ply search
+                else -> 2200L             // Deep 24-30+ ply search with 4.5s background Ponder
             }
             else -> when {
-                pieceCount <= 5 -> 280L   // TB5 instant
-                pieceCount <= 7 -> 800L   // 6–7 pieces gets >= midgame time
-                else -> 700L              // 2-4T Freed + background Ponder
+                pieceCount <= 5 -> 260L   // TB5/TB6 instant
+                pieceCount <= 7 -> 1100L  // 6–7 pieces deep endgame budget
+                else -> 850L              // 4T Freed + 3.0-3.5s background Ponder
             }
         }
 
@@ -2361,7 +2411,7 @@ class MakhosOverlayService : AccessibilityService() {
         return when {
             pick.isTbHit -> {
                 val verdict = wdl ?: if (pick.isForcedWin) "WIN" else "DRAW"
-                "TB5 $verdict | $kTag" to false
+                "${FreedUciEngine.getActiveTbTag()} $verdict | $kTag" to false
             }
             wdl == "WIN" || pick.isForcedWin -> "WIN | $kTag" to false
             wdl == "LOSS" -> "LOSS | $kTag" to false
@@ -3742,6 +3792,26 @@ class MakhosOverlayService : AccessibilityService() {
             invalidate()
         }
 
+        fun setStatusOnly(text: String, alert: Boolean, pill: Boolean) {
+            // Do not overwrite an active move evaluation pill once an arrow is already displayed
+            if (points != null) return
+            showPill = pill
+            statusText = text
+            statusAlert = alert
+            updateVisibility()
+            invalidate()
+        }
+
+        fun clearStatusIfNoArrow() {
+            if (points != null) return
+            if (statusText.isNotEmpty()) {
+                statusText = ""
+                statusAlert = false
+                updateVisibility()
+                invalidate()
+            }
+        }
+
         fun clearStatus() {
             statusText = ""
             statusAlert = false
@@ -3790,7 +3860,7 @@ class MakhosOverlayService : AccessibilityService() {
                 top = max(edge, bTop - pillH - edge)
             }
             pillRect.set(left, top, left + pillW, top + pillH)
-            val gold = isHighlight || statusText.startsWith("WIN") || statusText.startsWith("TB5")
+            val gold = isHighlight || statusText.startsWith("WIN") || statusText.startsWith("TB") || statusText.endsWith("READY")
             if (statusAlert) {
                 pillFill.color = Color.parseColor("#DD8B1A1A")
                 pillBorder.color = Color.parseColor("#FFFF5252")
@@ -3928,6 +3998,7 @@ class MakhosOverlayService : AccessibilityService() {
         MakhosEngine.cancel()
         worker.shutdownNow()
         ponderExecutor.shutdownNow()
+        warmupExecutor.shutdownNow()
         Thread({ FreedUciEngine.shutdown() }, "FreedUciShutdown").apply {
             isDaemon = true
             start()
