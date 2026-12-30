@@ -442,20 +442,30 @@ object FreedUciEngine {
     private fun extractTbDirIfPresent(ctx: Context): Pair<File, String>? {
         // Optional external Clockless TB2-TB6 directory (no APK bloat if absent)
         try {
-            val extRoot = ctx.getExternalFilesDir(null)
-            if (extRoot != null && !skipExternalTb) {
-                val extTb6 = File(extRoot, "tb6")
-                val listed = extTb6.listFiles { f -> f.isFile && f.name.startsWith("tbc_") && f.name.endsWith(".bin") }
-                val cnt6 = listed?.size ?: -1
-                if (cnt6 >= 80) {
-                    lastTb6Diag = ""
-                    return extTb6 to "TB6"
-                } else if (extTb6.exists()) {
-                    lastTb6Diag = "tb6:cnt=$cnt6"
+            if (!skipExternalTb) {
+                val roots = ArrayList<File>(2)
+                ctx.getExternalFilesDir(null)?.let { roots.add(it) }
+                val directExt = File("/storage/emulated/0/Android/data/${ctx.packageName}/files")
+                if (roots.none { it.absolutePath == directExt.absolutePath }) {
+                    roots.add(directExt)
                 }
+                var bestDiag = "NO6:noDir"
+                for (root in roots) {
+                    val extTb6 = File(root, "tb6")
+                    val listed = extTb6.listFiles { f -> f.isFile && f.name.startsWith("tbc_") && f.name.endsWith(".bin") }
+                    val cnt6 = listed?.size ?: -1
+                    if (cnt6 >= 80) {
+                        lastTb6Diag = ""
+                        return extTb6 to "TB6"
+                    }
+                    if (extTb6.exists()) {
+                        bestDiag = "NO6:cnt=$cnt6,r=${extTb6.canRead()}"
+                    }
+                }
+                lastTb6Diag = bestDiag
             }
         } catch (e: Exception) {
-            lastTb6Diag = "tb6:ex=${e.javaClass.simpleName}"
+            lastTb6Diag = "NO6:ex=${e.javaClass.simpleName}"
         }
         val tb5 = extractZipTb(ctx, "freed_tb5.dat", "tb5", ".tb5_v1_ready", 35)
         if (tb5 != null) {
@@ -590,10 +600,13 @@ object FreedUciEngine {
             while (SystemClock.elapsedRealtime() < readyDeadline) {
                 val line = pollLine(q, readyDeadline) ?: break
                 val trimmed = line.trim()
-                if (trimmed.contains("tb6 fallback")) {
-                    lastTb6Diag = trimmed.substringAfter("tb6 fallback").trim().ifEmpty { "tb6:fb" }
-                } else if (trimmed.contains("clockless TB") && trimmed.contains("failed")) {
-                    lastTb6Diag = trimmed.substringAfter("clockless TB").trim().take(36)
+                if (tbInfo?.second == "TB6") {
+                    if (trimmed.contains("tb6 fallback")) {
+                        val detail = trimmed.substringAfter("tb6 fallback").trim().ifEmpty { "fb" }
+                        lastTb6Diag = "TB6:$detail"
+                    } else if (trimmed.contains("clockless TB") && trimmed.contains("failed")) {
+                        lastTb6Diag = "TB6:" + trimmed.substringAfter("clockless TB").trim().take(32)
+                    }
                 }
                 if (trimmed.contains("clockless TB") && trimmed.contains("ready")) {
                     tbVerifiedReady = true
