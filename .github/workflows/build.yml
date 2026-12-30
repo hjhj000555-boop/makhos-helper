@@ -104,7 +104,7 @@ jobs:
           old_attach = "    uint32_t max_pieces = tb_set != NULL ? 6U : 0U;"
           new_attach = (
               "    uint32_t tb_cap = s->tbc_max_pieces > 0U ? s->tbc_max_pieces : 5U;\n"
-              "    uint32_t max_pieces = tb_set != NULL ? (freed_piece_count(s->state) <= (tb_cap + 2U) ? tb_cap : 4U) : 0U;"
+              "    uint32_t max_pieces = tb_set != NULL ? (freed_piece_count(s->state) <= (int)(tb_cap + 2U) ? tb_cap : 4U) : 0U;"
           )
           assert old_attach in s, "attach_active_tb max_pieces not found"
           s = s.replace(old_attach, new_attach, 1)
