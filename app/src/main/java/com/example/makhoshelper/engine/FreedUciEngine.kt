@@ -655,8 +655,11 @@ object FreedUciEngine {
                     Log.w(TAG, "Clockless TB not verified ready: ${tbInfo.first.absolutePath}")
                 }
             }
-            val diagSuffix = if (activeTbTag != "TB6" && lastTb6Diag.isNotEmpty()) " [$lastTb6Diag]" else ""
-            lastStatusSummary = "Freed V3 พร้อม (${tags.joinToString(" · ")})$diagSuffix"
+            lastStatusSummary = if (activeTbTag != "TB6" && lastTb6Diag.isNotEmpty()) {
+                "[$lastTb6Diag] (${tags.joinToString("·")})"
+            } else {
+                "Freed V3 พร้อม (${tags.joinToString(" · ")})"
+            }
             Log.i(TAG, lastStatusSummary)
             true
         } catch (e: Exception) {
