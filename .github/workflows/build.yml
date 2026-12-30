@@ -23,7 +23,7 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Clone Freed V3.0.0, patch TB5 support, and build arm64-v8a NNUE binary
+      - name: Clone Freed V3.0.0, patch TB5/TB6 auto-support, and build arm64-v8a NNUE binary
         run: |
           set -e
           NDK="${ANDROID_NDK_LATEST_HOME:-}"
@@ -52,12 +52,66 @@ jobs:
           git reset -q --hard
           git checkout -q d0edad79bdbcef0e872e2f192b0fe05974638033
 
-          # Enable Clockless TB2-TB5 (max_pieces=5) in freed_uci.c; probe TB5 in endgame (<=7 pieces)
-          # and RAM-resident TB2-TB4 in midgame (>=8 pieces) to prevent flash mmap stalls on mobile
-          sed -i 's/tbc_open(s->clockless_tb_dir, 6U,/tbc_open(s->clockless_tb_dir, 5U,/g' native/freed_uci.c
-          sed -i 's/uint32_t max_pieces = tb_set != NULL ? 6U : 0U;/uint32_t max_pieces = tb_set != NULL ? (freed_piece_count(s->state) <= 7 ? 5U : 4U) : 0U;/g' native/freed_uci.c
-          grep -q 'tbc_open(s->clockless_tb_dir, 5U,' native/freed_uci.c
-          grep -q 'freed_piece_count(s->state) <= 7 ? 5U : 4U' native/freed_uci.c
+          # Enable Clockless TB2-TB6 auto-detection (tries TB6 first, falls back cleanly to bundled TB5);
+          # probes full TB6 (<=8 pieces) or TB5 (<=7 pieces) in endgame and RAM-resident TB2-TB4 in midgame.
+          python3 - << 'PYEOF'
+          p = "native/freed_uci.c"
+          s = open(p, encoding="utf-8").read()
+          old_struct = "    bool tbc_verified;"
+          new_struct = "    bool tbc_verified;\n    uint32_t tbc_max_pieces;"
+          assert old_struct in s, "tbc_verified field not found"
+          s = s.replace(old_struct, new_struct, 1)
+
+          old_rel = "    s->tbc_verified = false;"
+          new_rel = "    s->tbc_verified = false;\n    s->tbc_max_pieces = 0U;"
+          assert old_rel in s, "release_tbc block not found"
+          s = s.replace(old_rel, new_rel, 1)
+
+          old_open = "    int32_t rc = s->ops->tbc_open(s->clockless_tb_dir, 6U, &set, &failed_key);"
+          new_open = (
+              "    uint32_t opened_max = 6U;\n"
+              "    int32_t rc = s->ops->tbc_open(s->clockless_tb_dir, 6U, &set, &failed_key);\n"
+              "    if (rc != MK_EG_OK || set == NULL) {\n"
+              "        opened_max = 5U;\n"
+              "        set = NULL;\n"
+              "        failed_key = -1;\n"
+              "        rc = s->ops->tbc_open(s->clockless_tb_dir, 5U, &set, &failed_key);\n"
+              "    }"
+          )
+          assert old_open in s, "tbc_open call not found"
+          s = s.replace(old_open, new_open, 1)
+
+          old_set = "\n        s->tbc_set = set;\n"
+          new_set = "\n        s->tbc_set = set;\n        s->tbc_max_pieces = opened_max;\n"
+          assert old_set in s, "tbc_set skip_verify not found"
+          s = s.replace(old_set, new_set, 1)
+
+          old_set2 = "\n    s->tbc_set = set;\n"
+          new_set2 = "\n    s->tbc_set = set;\n    s->tbc_max_pieces = opened_max;\n"
+          assert old_set2 in s, "tbc_set verified not found"
+          s = s.replace(old_set2, new_set2, 1)
+
+          old_msg1 = 'uci_send(s, "info string clockless TB2-6 ready (%u signatures, verify skipped) from %s",\n                     sigs, s->clockless_tb_dir);'
+          new_msg1 = 'uci_send(s, "info string clockless TB2-%u ready (%u signatures, verify skipped) from %s",\n                     opened_max, sigs, s->clockless_tb_dir);'
+          assert old_msg1 in s, "tbc skip_verify ready msg not found"
+          s = s.replace(old_msg1, new_msg1, 1)
+
+          old_msg2 = 'uci_send(s, "info string clockless TB2-6 ready (%u signatures) from %s", sigs,\n                 s->clockless_tb_dir);'
+          new_msg2 = 'uci_send(s, "info string clockless TB2-%u ready (%u signatures) from %s", opened_max, sigs,\n                 s->clockless_tb_dir);'
+          assert old_msg2 in s, "tbc verified ready msg not found"
+          s = s.replace(old_msg2, new_msg2, 1)
+
+          old_attach = "    uint32_t max_pieces = tb_set != NULL ? 6U : 0U;"
+          new_attach = (
+              "    uint32_t tb_cap = s->tbc_max_pieces > 0U ? s->tbc_max_pieces : 5U;\n"
+              "    uint32_t max_pieces = tb_set != NULL ? (freed_piece_count(s->state) <= (tb_cap + 2U) ? tb_cap : 4U) : 0U;"
+          )
+          assert old_attach in s, "attach_active_tb max_pieces not found"
+          s = s.replace(old_attach, new_attach, 1)
+
+          open(p, "w", encoding="utf-8").write(s)
+          PYEOF
+          grep -q 'tbc_max_pieces' native/freed_uci.c
 
           # Prevent Android 12 THP compaction stall on TT allocation and pre-allocate SMP/TT during isready warmup
           sed -i 's/#if defined(MADV_HUGEPAGE)/#if 0/' native/core/search_types.h
