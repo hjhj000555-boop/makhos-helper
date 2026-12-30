@@ -172,6 +172,7 @@ object FreedUciEngine {
     @Volatile private var bootStartedAtMs = 0L
     @Volatile private var skipExternalTb = false
     @Volatile private var activeTbTag = "TB5"
+    @Volatile private var lastTb6Diag = ""
 
     fun isBooting(): Boolean {
         val t = bootStartedAtMs
@@ -444,12 +445,18 @@ object FreedUciEngine {
             val extRoot = ctx.getExternalFilesDir(null)
             if (extRoot != null && !skipExternalTb) {
                 val extTb6 = File(extRoot, "tb6")
-                val cnt6 = extTb6.listFiles { f -> f.isFile && f.name.startsWith("tbc_") && f.name.endsWith(".bin") }?.size ?: 0
+                val listed = extTb6.listFiles { f -> f.isFile && f.name.startsWith("tbc_") && f.name.endsWith(".bin") }
+                val cnt6 = listed?.size ?: -1
                 if (cnt6 >= 80) {
+                    lastTb6Diag = ""
                     return extTb6 to "TB6"
+                } else if (extTb6.exists()) {
+                    lastTb6Diag = "tb6:cnt=$cnt6"
                 }
             }
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            lastTb6Diag = "tb6:ex=${e.javaClass.simpleName}"
+        }
         val tb5 = extractZipTb(ctx, "freed_tb5.dat", "tb5", ".tb5_v1_ready", 35)
         if (tb5 != null) {
             try { File(ctx.filesDir, "tb4").deleteRecursively() } catch (_: Exception) { }
@@ -583,6 +590,11 @@ object FreedUciEngine {
             while (SystemClock.elapsedRealtime() < readyDeadline) {
                 val line = pollLine(q, readyDeadline) ?: break
                 val trimmed = line.trim()
+                if (trimmed.contains("tb6 fallback")) {
+                    lastTb6Diag = trimmed.substringAfter("tb6 fallback").trim().ifEmpty { "tb6:fb" }
+                } else if (trimmed.contains("clockless TB") && trimmed.contains("failed")) {
+                    lastTb6Diag = trimmed.substringAfter("clockless TB").trim().take(36)
+                }
                 if (trimmed.contains("clockless TB") && trimmed.contains("ready")) {
                     tbVerifiedReady = true
                     verifiedTbMax = when {
@@ -643,7 +655,8 @@ object FreedUciEngine {
                     Log.w(TAG, "Clockless TB not verified ready: ${tbInfo.first.absolutePath}")
                 }
             }
-            lastStatusSummary = "Freed V3 พร้อม (${tags.joinToString(" · ")})"
+            val diagSuffix = if (activeTbTag != "TB6" && lastTb6Diag.isNotEmpty()) " [$lastTb6Diag]" else ""
+            lastStatusSummary = "Freed V3 พร้อม (${tags.joinToString(" · ")})$diagSuffix"
             Log.i(TAG, lastStatusSummary)
             true
         } catch (e: Exception) {
