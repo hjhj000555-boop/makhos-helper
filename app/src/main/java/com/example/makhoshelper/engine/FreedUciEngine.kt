@@ -176,7 +176,7 @@ object FreedUciEngine {
 
     fun isBooting(): Boolean {
         val t = bootStartedAtMs
-        return t > 0L && SystemClock.elapsedRealtime() - t < 25_000L
+        return t > 0L && SystemClock.elapsedRealtime() - t < 65_000L
     }
 
     fun getActiveTbTag(): String = activeTbTag
@@ -596,7 +596,8 @@ object FreedUciEngine {
             var verifiedTbMax = 0
             var nnueVerified = !nnueRequired
             var nnueFailed = false
-            val readyDeadline = SystemClock.elapsedRealtime() + 25000L
+            val readyStartMs = SystemClock.elapsedRealtime()
+            val readyDeadline = readyStartMs + if (tbInfo?.second == "TB6") 60_000L else 25_000L
             while (SystemClock.elapsedRealtime() < readyDeadline) {
                 val line = pollLine(q, readyDeadline) ?: break
                 val trimmed = line.trim()
@@ -627,7 +628,12 @@ object FreedUciEngine {
                 }
             }
             if (tbInfo?.second == "TB6" && (!gotReady || !tbVerifiedReady) && !Thread.currentThread().isInterrupted) {
-                Log.w(TAG, "External TB6 failed to load; falling back to bundled TB5")
+                if (lastTb6Diag.isEmpty()) {
+                    val elapsedS = (SystemClock.elapsedRealtime() - readyStartMs) / 1000L
+                    val exCode = try { p.exitValue() } catch (_: Exception) { -1 }
+                    lastTb6Diag = "TB6:r=$gotReady,v=$tbVerifiedReady,ex=$exCode,${elapsedS}s"
+                }
+                Log.w(TAG, "External TB6 failed to load ($lastTb6Diag); falling back to bundled TB5")
                 skipExternalTb = true
                 shutdownLocked()
                 return ensureStarted()
