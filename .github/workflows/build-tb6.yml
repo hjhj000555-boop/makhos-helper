@@ -1,0 +1,192 @@
+name: Generate Clockless TB6 (Resumable)
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_when_done:
+        description: 'Run full TB2-TB6 verify after build finishes'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-tb6:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: tb6-clockless
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
+          df -h /
+
+      - name: Build Clockless TB generator (makhos_tb_clockless)
+        run: |
+          set -e
+          git clone https://github.com/1112eee2/Freed.git /tmp/Freed
+          cd /tmp/Freed
+          git checkout -q 18fafda2ee2851943fbedad6d0bf95fd5d42d391
+          sed -i 's/__cpuidex(registers, 7, 0);/registers[1] = __builtin_cpu_supports("bmi2") ? (1 << 8) : 0;/' native/makhos_tb4.c
+          gcc -O3 -march=native -std=c17 -D_GNU_SOURCE -fopenmp -Inative \
+            native/makhos_tb_clockless.c -o /tmp/makhos_tb_clockless -lm -lpthread
+          test -x /tmp/makhos_tb_clockless
+
+      - name: Restore previous progress from Release (if resuming)
+        run: |
+          set -e
+          mkdir -p /tmp/tb6 /tmp/tb6_resume
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Found existing release $RELEASE_TAG — downloading completed parts..."
+            gh release download "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "tb6_part*.zip" \
+              --dir /tmp/tb6_resume || true
+            for z in /tmp/tb6_resume/tb6_part*.zip; do
+              [ -f "$z" ] || continue
+              unzip -qo "$z" -d /tmp/tb6
+              rm -f "$z"
+            done
+          fi
+          rm -rf /tmp/tb6_resume
+          COUNT=$(find /tmp/tb6 -maxdepth 1 -name 'tbc_*.bin' | wc -l)
+          echo "Existing tbc_*.bin count before build: $COUNT"
+
+      - name: Generate Clockless TB2-TB6 (with 4h 35m soft cutoff for safe upload)
+        id: gen
+        run: |
+          set +e
+          THREADS=$(nproc)
+          echo "Using $THREADS threads"
+          # 16500s = 4h 35m, leaving ~80m for verify/zip/upload inside the 6h runner limit
+          timeout -s TERM 16500 /tmp/makhos_tb_clockless build /tmp/tb6 6 "$THREADS"
+          RC=$?
+          set -e
+
+          # Remove any interrupted .tmp file (completed .bin files are written atomically)
+          rm -f /tmp/tb6/*.tmp
+
+          COUNT=$(find /tmp/tb6 -maxdepth 1 -name 'tbc_*.bin' | wc -l)
+          echo "tbc_count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Generator exited with RC=$RC, total tbc_*.bin files=$COUNT"
+
+          if [ "$RC" -eq 0 ]; then
+            echo "build_done=true" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" -eq 124 ] || [ "$RC" -eq 143 ]; then
+            echo "build_done=false" >> "$GITHUB_OUTPUT"
+            echo "Soft time limit reached cleanly — progress will be uploaded so next run resumes."
+          else
+            echo "Unexpected generator failure (RC=$RC)"
+            exit "$RC"
+          fi
+
+      - name: Verify TB2-TB6 (if build finished and enabled)
+        id: verify
+        if: steps.gen.outputs.build_done == 'true' && inputs.verify_when_done == true
+        run: |
+          set +e
+          THREADS=$(nproc)
+          # Cap verify to 40m so we never miss the release upload window
+          timeout -s TERM 2400 /tmp/makhos_tb_clockless verify /tmp/tb6 2 6 "$THREADS"
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" -eq 124 ] || [ "$RC" -eq 143 ]; then
+            echo "verified=timeout" >> "$GITHUB_OUTPUT"
+            echo "Verify hit time cap; tables are still complete and will be uploaded."
+          else
+            echo "Verify failed with RC=$RC"
+            exit "$RC"
+          fi
+
+      - name: Pack into <=1.75 GB standalone zip parts and SHA256SUMS
+        run: |
+          set -e
+          mkdir -p /tmp/tb6_out
+          python3 - << 'PYEOF'
+          import glob, hashlib, os, zipfile
+
+          files = sorted(glob.glob("/tmp/tb6/tbc_*.bin"))
+          assert len(files) > 0, "No tbc_*.bin files generated"
+
+          out_dir = "/tmp/tb6_out"
+          max_part_bytes = int(1.75 * 1024 * 1024 * 1024)  # safe under GitHub 2 GiB asset limit
+          part_idx = 1
+          cur_zip_path = os.path.join(out_dir, f"tb6_part{part_idx}.zip")
+          zf = zipfile.ZipFile(cur_zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4)
+
+          sha_lines = []
+          raw_total = 0
+
+          for f in files:
+              name = os.path.basename(f)
+              raw_total += os.path.getsize(f)
+
+              # Compute SHA-256
+              h = hashlib.sha256()
+              with open(f, "rb") as fp:
+                  for chunk in iter(lambda: fp.read(4 * 1024 * 1024), b""):
+                      h.update(chunk)
+              sha_lines.append(f"{h.hexdigest()}  {name}\n")
+
+              zf.write(f, name)
+              zf.fp.flush()
+              if os.path.getsize(cur_zip_path) >= max_part_bytes and f != files[-1]:
+                  zf.close()
+                  print(f"Closed {cur_zip_path}: {os.path.getsize(cur_zip_path)/(1024**3):.2f} GiB")
+                  part_idx += 1
+                  cur_zip_path = os.path.join(out_dir, f"tb6_part{part_idx}.zip")
+                  zf = zipfile.ZipFile(cur_zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4)
+
+          zf.close()
+          print(f"Closed {cur_zip_path}: {os.path.getsize(cur_zip_path)/(1024**3):.2f} GiB")
+
+          with open(os.path.join(out_dir, "SHA256SUMS.txt"), "w", encoding="utf-8") as sf:
+              sf.writelines(sha_lines)
+
+          zip_total = sum(os.path.getsize(p) for p in glob.glob(os.path.join(out_dir, "tb6_part*.zip")))
+          print(f"Packed {len(files)} tables into {part_idx} zip part(s): raw={raw_total/(1024**3):.2f} GiB -> zip={zip_total/(1024**3):.2f} GiB")
+          PYEOF
+          ls -lh /tmp/tb6_out/
+
+      - name: Publish or update GitHub Release (tb6-clockless)
+        run: |
+          set -e
+          COUNT="${{ steps.gen.outputs.tbc_count }}"
+          DONE="${{ steps.gen.outputs.build_done }}"
+          VERIFIED="${{ steps.verify.outputs.verified || 'skipped' }}"
+
+          if [ "$DONE" = "true" ]; then
+            STATUS_LINE="COMPLETE ($COUNT tables, verify=$VERIFIED)"
+            NEXT_LINE="Download all tb6_part*.zip files and extract every tbc_*.bin directly into /Android/data/com.example.makhoshelper/files/tb6"
+          else
+            STATUS_LINE="IN PROGRESS ($COUNT tables saved so far)"
+            NEXT_LINE="Run the 'Generate Clockless TB6 (Resumable)' workflow again to automatically resume from where it stopped."
+          fi
+
+          NOTES=$(printf "Status: %s\n\n%s\n" "$STATUS_LINE" "$NEXT_LINE")
+
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Clockless TB2-TB6 Tables" \
+              --notes "$NOTES"
+          else
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --notes "$NOTES"
+            # Remove old zip parts first so no stale part numbers remain
+            OLD_ASSETS=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep '^tb6_part.*\.zip$' || true)
+            for a in $OLD_ASSETS; do
+              gh release delete-asset "$RELEASE_TAG" "$a" --repo "$GITHUB_REPOSITORY" --yes || true
+            done
+          fi
+
+          gh release upload "$RELEASE_TAG" /tmp/tb6_out/* --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Release updated: $STATUS_LINE"
