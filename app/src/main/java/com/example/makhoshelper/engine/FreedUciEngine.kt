@@ -21,8 +21,8 @@ object FreedUciEngine {
     private const val TAG = "FreedUci"
     private const val EOF_SENTINEL = "__FREED_EOF__"
     private const val INTERRUPTED_SENTINEL = "__FREED_INTERRUPTED__"
-    private const val SEARCH_CACHE_MAX = 32
-    private const val PONDER_CACHE_MAX = 16
+    private const val SEARCH_CACHE_MAX = 64
+    private const val PONDER_CACHE_MAX = 48
     private const val NNUE_FILE_NAME = "freed_v3_0d8f04a8.mknnue"
 
     private data class PonderEntry(
@@ -37,7 +37,21 @@ object FreedUciEngine {
         val evalCp: Int = 0,
         val isBookHit: Boolean = false,
         val isTbHit: Boolean = false,
-        val wdlOutcome: String? = null
+        val wdlOutcome: String? = null,
+        val depth: Int = 0,
+        val dtmPlies: Int = 0,
+        val isPonderHit: Boolean = false,
+        val isForcedSingle: Boolean = false,
+        val pvOppMove: String? = null,
+        val rootCandidates: List<String> = emptyList()
+    )
+
+    data class RootComplexity(
+        val legalCount: Int,
+        val isCapture: Boolean,
+        val maxCaptures: Int,
+        val hasPromoMove: Boolean,
+        val oppHasThreat: Boolean
     )
 
     @Volatile private var appContext: Context? = null
@@ -68,6 +82,10 @@ object FreedUciEngine {
     private val options = HashSet<String>()
     @Volatile private var currentBookMode = "safe"
     private var appliedBookMode = ""
+    @Volatile private var currentPlayStyle = "fast"
+    private var appliedPlayStyle = ""
+    @Volatile private var lastPvAfterOurBoard: Array<IntArray>? = null
+    @Volatile private var lastPvOppToken: String? = null
     @Volatile private var lastStatusSummary = "กำลังเตรียม Freed V3..."
     @Volatile private var lastStartFailAtMs = 0L
     private val booting = AtomicBoolean(false)
@@ -103,9 +121,18 @@ object FreedUciEngine {
         searchCache[key] = value
     }
 
-    private fun getPonderCachedResult(fen: String, mode: String, minBudgetMs: Long): SearchResult? =
+    private fun ponderCacheKey(fen: String, mode: String, playStyle: String, historyTag: String): String =
+        if (historyTag.isEmpty()) "$fen|$mode|$playStyle" else "$fen|$mode|$playStyle|$historyTag"
+
+    private fun getPonderCachedResult(
+        fen: String,
+        mode: String,
+        playStyle: String,
+        historyTag: String,
+        minBudgetMs: Long
+    ): SearchResult? =
         synchronized(searchCache) {
-            val entry = ponderCache["$fen|$mode"]
+            val entry = ponderCache[ponderCacheKey(fen, mode, playStyle, historyTag)]
             if (entry == null) {
                 null
             } else {
@@ -113,13 +140,28 @@ object FreedUciEngine {
                     entry.result.isTbHit ||
                     entry.result.isBookHit ||
                     entry.budgetMs >= (minBudgetMs * 7L) / 10L
-                if (ok) entry.result else null
+                if (ok) entry.result.copy(isPonderHit = true) else null
             }
         }
 
-    private fun putPonderCachedResult(fen: String, mode: String, entry: PonderEntry) =
+    private fun getPonderCachedBudgetMs(
+        fen: String,
+        mode: String,
+        playStyle: String,
+        historyTag: String
+    ): Long = synchronized(searchCache) {
+        ponderCache[ponderCacheKey(fen, mode, playStyle, historyTag)]?.budgetMs ?: 0L
+    }
+
+    private fun putPonderCachedResult(
+        fen: String,
+        mode: String,
+        playStyle: String,
+        historyTag: String,
+        entry: PonderEntry
+    ) =
         synchronized(searchCache) {
-            val key = "$fen|$mode"
+            val key = ponderCacheKey(fen, mode, playStyle, historyTag)
             val existing = ponderCache[key]
             if (existing == null || entry.budgetMs >= existing.budgetMs || entry.result.isForcedWin || entry.result.isTbHit) {
                 ponderCache[key] = entry
@@ -240,6 +282,8 @@ object FreedUciEngine {
             histMoves.clear()
             histFenCounts.clear()
         }
+        lastPvAfterOurBoard = null
+        lastPvOppToken = null
     }
 
     private fun flushNewGameLocked(w: BufferedWriter, q: LinkedBlockingQueue<String>): Boolean {
@@ -298,6 +342,20 @@ object FreedUciEngine {
         }
     }
 
+    fun setPlayStyle(style: String) {
+        val clean = when (style) {
+            "fast", "trap", "balanced" -> style
+            else -> "fast"
+        }
+        if (clean != currentPlayStyle) {
+            currentPlayStyle = clean
+            abortPonderAsync()
+            synchronized(searchCache) {
+                ponderCache.clear()
+            }
+        }
+    }
+
     fun shutdown() {
         synchronized(reqLock) {
             latestKey = null
@@ -319,6 +377,9 @@ object FreedUciEngine {
         pendingNewGame = false
         ttDirty = false
         appliedBookMode = ""
+        appliedPlayStyle = ""
+        lastPvAfterOurBoard = null
+        lastPvOppToken = null
         doneKey = null
         doneResult = null
         doneAtMs = 0L
@@ -504,8 +565,8 @@ object FreedUciEngine {
             val nnueFile = copyAssetIfPresent(ctx, "freed_nnue.dat", NNUE_FILE_NAME)
                 ?: copyAssetIfPresent(ctx, "model.mknnue", NNUE_FILE_NAME)
 
-            // Tables are pre-verified with FNV-1a during build; --skip-tb-verify enables instant mmap startup
-            val pb = ProcessBuilder(bin.absolutePath, "uci", "--skip-tb-verify")
+            // Tables are pre-verified with FNV-1a during build; --skip-tb-verify MUST precede 'uci' for instant mmap startup
+            val pb = ProcessBuilder(bin.absolutePath, "--skip-tb-verify", "uci")
             pb.directory(ctx.filesDir)
             pb.redirectErrorStream(true)
             val p = pb.start()
@@ -555,13 +616,20 @@ object FreedUciEngine {
                 return false
             }
 
-            // 2..4 Lazy SMP threads; 128 MB Hash on 4 GB+ RAM (fast ucinewgame & zero compaction stalls), 64 MB below.
+            // 2..4 Lazy SMP threads; 256 MB Hash on 8 GB RAM, 128 MB on 4-6 GB, 64 MB below.
             val threads = searchThreads()
             val hashMb = optimalHashMb(ctx)
             setOpt(w, "Threads", threads.toString())
             setOpt(w, "Hash", hashMb.toString())
             if (options.contains("Rules")) {
                 setOpt(w, "Rules", "invincible2")
+            }
+            if (options.contains("PlayStyle")) {
+                val initStyle = currentPlayStyle
+                setOpt(w, "PlayStyle", initStyle)
+                appliedPlayStyle = initStyle
+            } else {
+                appliedPlayStyle = ""
             }
             val nnueRequired = options.contains("NnueFile")
             if (nnueRequired && nnueFile == null) {
@@ -806,7 +874,11 @@ object FreedUciEngine {
         }
     }
 
-    private data class PositionState(val positionCmd: String, val historySensitive: Boolean)
+    private data class PositionState(
+        val positionCmd: String,
+        val historySensitive: Boolean,
+        val historyTag: String
+    )
 
     private fun countPieces(board: Array<IntArray>): Int {
         var n = 0
@@ -822,6 +894,116 @@ object FreedUciEngine {
         if (m.captures.isNotEmpty()) return false
         val p = board[m.fromRow][m.fromCol]
         return p == MakhosEngine.P_KING || p == MakhosEngine.O_KING
+    }
+
+    private fun occupancyMasksLong(board: Array<IntArray>): Long {
+        var mine = 0
+        var opp = 0
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if ((r + c) % 2 != 1) continue
+                val bit = 1 shl (r * 4 + c / 2)
+                when (board[r][c]) {
+                    MakhosEngine.P_MAN, MakhosEngine.P_KING -> mine = mine or bit
+                    MakhosEngine.O_MAN, MakhosEngine.O_KING -> opp = opp or bit
+                }
+            }
+        }
+        return (mine.toLong() and 0xFFFFFFFFL) or ((opp.toLong() and 0xFFFFFFFFL) shl 32)
+    }
+
+    /**
+     * Exact rule-driven King propagator: finds whether occupancy masks ([mineMask], [oppMask]) are
+     * reachable from [prev] by 0, 1, or up to [maxPlies] legal moves and all matching continuations
+     * agree on the exact resulting 8x8 piece/King grid. Immediately purges captured Kings and tracks
+     * promotions without visual delay or dead-King ghosting.
+     */
+    fun reconcileBoardFromBaseline(
+        prev: Array<IntArray>,
+        prevIsPlayerTurn: Boolean,
+        mineMask: Int,
+        oppMask: Int,
+        maxPlies: Int = 2
+    ): Array<IntArray>? {
+        val targetMasks = (mineMask.toLong() and 0xFFFFFFFFL) or ((oppMask.toLong() and 0xFFFFFFFFL) shl 32)
+        if (occupancyMasksLong(prev) == targetMasks) {
+            return Array(8) { prev[it].copyOf() }
+        }
+        var matched: Array<IntArray>? = null
+        val firstMoves = generateLegalMoves(prev, prevIsPlayerTurn)
+        for (m1 in firstMoves) {
+            val after1 = applyMove(prev, m1, prevIsPlayerTurn)
+            if (occupancyMasksLong(after1) == targetMasks) {
+                val cur = matched
+                if (cur == null) {
+                    matched = after1
+                } else if (!boardsEqual(cur, after1)) {
+                    return null
+                }
+            }
+        }
+        if (matched != null) return matched
+        if (maxPlies < 2) return null
+        for (m1 in firstMoves) {
+            val mid = applyMove(prev, m1, prevIsPlayerTurn)
+            val secondMoves = generateLegalMoves(mid, !prevIsPlayerTurn)
+            for (m2 in secondMoves) {
+                val after2 = applyMove(mid, m2, !prevIsPlayerTurn)
+                if (occupancyMasksLong(after2) == targetMasks) {
+                    val cur = matched
+                    if (cur == null) {
+                        matched = after2
+                    } else if (!boardsEqual(cur, after2)) {
+                        return null
+                    }
+                }
+            }
+        }
+        return matched
+    }
+
+    fun matchesLegalOccupancy(
+        prev: Array<IntArray>,
+        prevIsPlayerTurn: Boolean,
+        mineMask: Int,
+        oppMask: Int,
+        maxPlies: Int = 2
+    ): Boolean = reconcileBoardFromBaseline(prev, prevIsPlayerTurn, mineMask, oppMask, maxPlies) != null
+
+    fun inspectRootComplexity(board: Array<IntArray>, isPlayerTurn: Boolean = true): RootComplexity {
+        val legal = generateLegalMoves(board, isPlayerTurn)
+        if (legal.isEmpty()) {
+            return RootComplexity(
+                legalCount = 0,
+                isCapture = false,
+                maxCaptures = 0,
+                hasPromoMove = false,
+                oppHasThreat = false
+            )
+        }
+        val promoRow = if (isPlayerTurn) 0 else 7
+        val manCode = if (isPlayerTurn) MakhosEngine.P_MAN else MakhosEngine.O_MAN
+        var maxCap = 0
+        var hasPromo = false
+        for (m in legal) {
+            if (m.captures.size > maxCap) maxCap = m.captures.size
+            if (!hasPromo && board[m.fromRow][m.fromCol] == manCode && m.toRow == promoRow) {
+                hasPromo = true
+            }
+        }
+        val oppMoves = generateLegalMoves(board, !isPlayerTurn)
+        val oppPromoRow = if (isPlayerTurn) 7 else 0
+        val oppManCode = if (isPlayerTurn) MakhosEngine.O_MAN else MakhosEngine.P_MAN
+        val oppThreat = oppMoves.any { m ->
+            m.captures.isNotEmpty() || (board[m.fromRow][m.fromCol] == oppManCode && m.toRow == oppPromoRow)
+        }
+        return RootComplexity(
+            legalCount = legal.size,
+            isCapture = maxCap > 0,
+            maxCaptures = maxCap,
+            hasPromoMove = hasPromo,
+            oppHasThreat = oppThreat
+        )
     }
 
     /**
@@ -878,7 +1060,8 @@ object FreedUciEngine {
                 if (prevTurn == isPlayerTurn && boardsEqual(board, prevBoard)) {
                     val cmd = if (histMoves.isEmpty()) "position fen $baseFen" else "position fen $baseFen moves ${histMoves.joinToString(" ")}"
                     val repCount = histFenCounts[currentFen] ?: 1
-                    return PositionState(cmd, repCount > 1 || histMoves.size >= 50)
+                    val tag = if (histMoves.isEmpty()) "" else "H:$cmd"
+                    return PositionState(cmd, repCount > 1 || histMoves.size >= 50, tag)
                 }
                 if (prevTurn == isPlayerTurn && histMoves.size < 78) {
                     // Missed the in-between ply (e.g. no ponder frame): bridge two plies so quiet King shuffles
@@ -897,7 +1080,7 @@ object FreedUciEngine {
                             histLastBoard = Array(8) { board[it].copyOf() }
                             histLastTurn = isPlayerTurn
                             val cmd = "position fen $baseFen moves ${histMoves.joinToString(" ")}"
-                            return PositionState(cmd, newCount > 1 || histMoves.size >= 40)
+                            return PositionState(cmd, newCount > 1 || histMoves.size >= 40, "H:$cmd")
                         }
                         histBaseFen = currentFen
                         histLastBoard = Array(8) { board[it].copyOf() }
@@ -905,7 +1088,7 @@ object FreedUciEngine {
                         histMoves.clear()
                         histFenCounts.clear()
                         histFenCounts[currentFen] = 1
-                        return PositionState("position fen $currentFen", false)
+                        return PositionState("position fen $currentFen", false, "")
                     }
                 }
                 if (prevTurn != isPlayerTurn && histMoves.size < 80) {
@@ -931,7 +1114,7 @@ object FreedUciEngine {
                             val newCount = (histFenCounts[currentFen] ?: 0) + 1
                             histFenCounts[currentFen] = newCount
                             val cmd = "position fen $baseFen moves ${histMoves.joinToString(" ")}"
-                            return PositionState(cmd, newCount > 1 || histMoves.size >= 40)
+                            return PositionState(cmd, newCount > 1 || histMoves.size >= 40, "H:$cmd")
                         }
                         // Verified legal Man move or capture: irreversible move resets draw clock cleanly
                         histBaseFen = currentFen
@@ -940,12 +1123,12 @@ object FreedUciEngine {
                         histMoves.clear()
                         histFenCounts.clear()
                         histFenCounts[currentFen] = 1
-                        return PositionState("position fen $currentFen", false)
+                        return PositionState("position fen $currentFen", false, "")
                     }
                 }
             }
             if (!isPlayerTurn && baseFen != null) {
-                return PositionState("position fen $currentFen", false)
+                return PositionState("position fen $currentFen", false, "")
             }
             // Fresh match or skipped ply: reset cleanly to current FEN
             histBaseFen = currentFen
@@ -954,7 +1137,7 @@ object FreedUciEngine {
             histMoves.clear()
             histFenCounts.clear()
             histFenCounts[currentFen] = 1
-            return PositionState("position fen $currentFen", false)
+            return PositionState("position fen $currentFen", false, "")
         }
     }
 
@@ -977,11 +1160,12 @@ object FreedUciEngine {
     }
 
     /**
-     * Two-stage background PV-Ponder during the opponent's turn:
-     * 1) Predicts the opponent's strongest reply (skipped if opponent has a single forced move).
-     * 2) Pre-computes our exact counter-move on the predicted board and caches it in [ponderCache]
-     *    so [searchBestMove] returns in <1ms if the opponent plays the predicted reply.
-     * Never interrupts an active player search and yields immediately via [abortPonderAsync].
+     * Multi-Candidate background PV-Ponder + Wave-2 Deepening during the opponent's turn:
+     * 1) Identifies up to 4 most likely opponent replies (4T Lazy SMP #1 + previous search PV reply
+     *    + MKNNUE9 root candidates + tactical fallback).
+     * 2) Pre-computes our counter-moves across those candidates in Wave 1 and stores them in [ponderCache]
+     *    keyed with exact move history, then deepens the top 2 replies in Wave 2 while opponent thinks.
+     * Yields in <5ms via [abortPonderAsync] the instant our turn begins.
      */
     fun ponderPosition(board: Array<IntArray>, moveTimeMs: Long = 2500L) {
         if (!isReady()) return
@@ -992,8 +1176,9 @@ object FreedUciEngine {
         val legalMoves = generateLegalMoves(snap, isPlayer = false)
         if (legalMoves.isEmpty()) return
         val mode = currentBookMode
+        val playStyle = currentPlayStyle
 
-        val ponderKey = "PONDER|$fen|$mode|$moveTimeMs"
+        val ponderKey = "PONDER|$fen|$mode|$playStyle|$moveTimeMs|${posState.historyTag}"
         val id = synchronized(reqLock) {
             if (playerSearchCount.get() > 0 || (searching && activeIsPlayerTurn)) return
             if (ponderKey == latestKey) return
@@ -1001,16 +1186,25 @@ object FreedUciEngine {
             latestReq.incrementAndGet().also { stopSearchInternal() }
         }
 
+        var needsReboot = false
         synchronized(this) {
-            if (id != latestReq.get() || !isReady()) return
-            val oppBestMove: MakhosEngine.Move?
-            val stage2Ms: Long
+            if (id != latestReq.get() || !isReady()) return@synchronized
+            val candidates = ArrayList<MakhosEngine.Move>(4)
+            fun addUnique(m: MakhosEngine.Move?) {
+                if (m == null || candidates.size >= 4) return
+                val dup = candidates.any {
+                    it.fromRow == m.fromRow && it.fromCol == m.fromCol &&
+                        it.toRow == m.toRow && it.toCol == m.toCol && it.path == m.path
+                }
+                if (!dup) candidates.add(m)
+            }
+
+            val stage1Ms: Long
             if (legalMoves.size == 1) {
-                oppBestMove = legalMoves[0]
-                stage2Ms = moveTimeMs
+                stage1Ms = 0L
+                addUnique(legalMoves[0])
             } else {
-                val stage1Ms = (moveTimeMs / 4L).coerceIn(300L, 700L).coerceAtMost(moveTimeMs)
-                stage2Ms = (moveTimeMs - stage1Ms).coerceAtLeast(0L)
+                stage1Ms = (moveTimeMs / 5L).coerceIn(240L, 480L).coerceAtMost(moveTimeMs)
                 val oppRes = runSearchOnce(
                     board = snap,
                     isPlayerTurn = false,
@@ -1020,52 +1214,153 @@ object FreedUciEngine {
                     positionCmd = posState.positionCmd,
                     mode = mode,
                     legalMoves = legalMoves,
-                    isPonderSearch = true
+                    isPonderSearch = true,
+                    softTimeMs = 0L,
+                    playStyle = playStyle
                 )
-                oppBestMove = oppRes?.move
+                if (!isReady()) {
+                    if (id == latestReq.get()) needsReboot = true
+                    return@synchronized
+                }
+                if (id != latestReq.get() || playerSearchCount.get() > 0) return@synchronized
+
+                addUnique(oppRes?.move)
+                val pvBoard = lastPvAfterOurBoard
+                val pvTok = lastPvOppToken
+                if (pvBoard != null && !pvTok.isNullOrEmpty() && boardsEqual(pvBoard, snap)) {
+                    addUnique(matchUciTokenToLegalMove(pvTok, snap, legalMoves))
+                }
+                oppRes?.rootCandidates?.forEach { tok ->
+                    addUnique(matchUciTokenToLegalMove(tok, snap, legalMoves))
+                }
+                if (candidates.size < 4 && legalMoves.size > candidates.size) {
+                    val rankedFallback = legalMoves.sortedByDescending { m ->
+                        val promo = if (snap[m.fromRow][m.fromCol] == MakhosEngine.O_MAN && m.toRow == 7) 500 else 0
+                        val center = if (m.toCol in 2..5) 20 else 0
+                        m.captures.size * 1000 + promo + center + m.toRow * 5
+                    }
+                    for (m in rankedFallback) {
+                        addUnique(m)
+                        if (candidates.size >= 4) break
+                    }
+                }
             }
 
-            if (oppBestMove == null || stage2Ms < 250L || id != latestReq.get() || !isReady()) return
-            if (playerSearchCount.get() > 0) return
+            val remMs = (moveTimeMs - stage1Ms).coerceAtLeast(0L)
+            if (candidates.isEmpty() || remMs < 220L || id != latestReq.get() || !isReady()) return@synchronized
+            if (playerSearchCount.get() > 0) return@synchronized
 
-            val predBoard = applyMove(snap, oppBestMove, isPlayerTurn = false)
-            val predFen = buildFen(predBoard, isPlayerTurn = true)
-            val predLegalMoves = generateLegalMoves(predBoard, isPlayer = true)
-            if (predLegalMoves.size <= 1) return
-            if (mode != "sharp-varied" && getPonderCachedResult(predFen, mode, stage2Ms) != null) return
+            fun ponderOneCandidate(oppMove: MakhosEngine.Move, budgetMs: Long, onlyIfDeeper: Boolean): Boolean {
+                if (budgetMs < 200L || id != latestReq.get() || playerSearchCount.get() > 0 || !isReady()) {
+                    return false
+                }
+                val predBoard = applyMove(snap, oppMove, isPlayerTurn = false)
+                val predFen = buildFen(predBoard, isPlayerTurn = true)
+                val predLegalMoves = generateLegalMoves(predBoard, isPlayer = true)
+                if (predLegalMoves.size <= 1) return true
 
-            val predPositionCmd = if (isQuietKingMove(snap, oppBestMove)) {
-                val uciOpp = formatUciMove(oppBestMove)
-                if (posState.positionCmd.contains(" moves ")) "${posState.positionCmd} $uciOpp"
-                else "${posState.positionCmd} moves $uciOpp"
-            } else {
-                "position fen $predFen"
+                val predPositionCmd: String
+                val predHistoryTag: String
+                if (isQuietKingMove(snap, oppMove)) {
+                    val uciOpp = formatUciMove(oppMove)
+                    predPositionCmd = if (posState.positionCmd.contains(" moves ")) {
+                        "${posState.positionCmd} $uciOpp"
+                    } else {
+                        "${posState.positionCmd} moves $uciOpp"
+                    }
+                    predHistoryTag = "H:$predPositionCmd"
+                } else {
+                    predPositionCmd = "position fen $predFen"
+                    predHistoryTag = ""
+                }
+
+                if (onlyIfDeeper) {
+                    if (getPonderCachedBudgetMs(predFen, mode, playStyle, predHistoryTag) >= budgetMs) {
+                        return true
+                    }
+                } else if (getPonderCachedResult(predFen, mode, playStyle, predHistoryTag, budgetMs) != null) {
+                    return true
+                }
+
+                val softMs = if (budgetMs >= 500L) (budgetMs * 72L) / 100L else 0L
+                val predRes = runSearchOnce(
+                    board = predBoard,
+                    isPlayerTurn = true,
+                    moveTimeMs = budgetMs,
+                    reqId = id,
+                    fen = predFen,
+                    positionCmd = predPositionCmd,
+                    mode = mode,
+                    legalMoves = predLegalMoves,
+                    isPonderSearch = true,
+                    softTimeMs = softMs,
+                    playStyle = playStyle
+                )
+                if (!isReady()) {
+                    if (id == latestReq.get()) needsReboot = true
+                    return false
+                }
+                if (predRes != null && id == latestReq.get() && (mode != "sharp-varied" || !predRes.isBookHit)) {
+                    putPonderCachedResult(
+                        predFen,
+                        mode,
+                        playStyle,
+                        predHistoryTag,
+                        PonderEntry(result = predRes, budgetMs = budgetMs)
+                    )
+                }
+                return id == latestReq.get() && playerSearchCount.get() == 0 && isReady()
             }
-            val predRes = runSearchOnce(
-                board = predBoard,
-                isPlayerTurn = true,
-                moveTimeMs = stage2Ms,
-                reqId = id,
-                fen = predFen,
-                positionCmd = predPositionCmd,
-                mode = mode,
-                legalMoves = predLegalMoves,
-                isPonderSearch = true
-            )
-            if (predRes != null && id == latestReq.get() && mode != "sharp-varied" && !posState.historySensitive) {
-                putPonderCachedResult(predFen, mode, PonderEntry(result = predRes, budgetMs = stage2Ms))
+
+            // Wave 1: Cover top 1..4 opponent replies so almost any move gives an Instant Ponder Hit
+            val wave1Budgets: LongArray = when {
+                candidates.size == 1 -> longArrayOf(remMs)
+                candidates.size == 2 -> longArrayOf((remMs * 64L) / 100L, (remMs * 36L) / 100L)
+                candidates.size >= 4 && moveTimeMs >= 3200L -> longArrayOf(
+                    (remMs * 46L) / 100L,
+                    (remMs * 25L) / 100L,
+                    (remMs * 17L) / 100L,
+                    ((remMs * 12L) / 100L).coerceAtLeast(240L)
+                )
+                else -> longArrayOf((remMs * 50L) / 100L, (remMs * 28L) / 100L, (remMs * 22L) / 100L)
+            }
+            for (i in wave1Budgets.indices) {
+                if (i >= candidates.size) break
+                if (!ponderOneCandidate(candidates[i], wave1Budgets[i], onlyIfDeeper = false)) {
+                    return@synchronized
+                }
+            }
+
+            // Wave 2: While opponent keeps thinking, deepen the top 2 replies to 26-34+ ply
+            if (candidates.size > 1 && id == latestReq.get() &&
+                playerSearchCount.get() == 0 && isReady()
+            ) {
+                val deep1 = ((moveTimeMs * 2L) / 3L).coerceIn(900L, 2400L)
+                if (!ponderOneCandidate(candidates[0], deep1, onlyIfDeeper = true)) return@synchronized
+                val deep2 = ((moveTimeMs * 2L) / 5L).coerceIn(600L, 1400L)
+                ponderOneCandidate(candidates[1], deep2, onlyIfDeeper = true)
             }
         }
+        if (needsReboot) rebootInBackground()
     }
 
-    fun searchBestMove(board: Array<IntArray>, isPlayerTurn: Boolean = true, moveTimeMs: Long = 1200L): SearchResult? {
+    fun searchBestMove(
+        board: Array<IntArray>,
+        isPlayerTurn: Boolean = true,
+        moveTimeMs: Long = 1200L,
+        softTimeMs: Long = 0L
+    ): SearchResult? {
         val arrivedAtMs = SystemClock.elapsedRealtime()
         val snap = Array(8) { board[it].copyOf() }
         val fen = buildFen(snap, isPlayerTurn)
         val posState = syncAndBuildPosition(snap, isPlayerTurn, fen)
         val mode = currentBookMode
-        val cacheable = (mode != "sharp-varied") && !posState.historySensitive
-        val cacheKey = if (posState.historySensitive) "$fen|$mode|$moveTimeMs|h${posState.positionCmd.length}" else "$fen|$mode|$moveTimeMs"
+        val playStyle = currentPlayStyle
+        val cacheKey = if (posState.historyTag.isNotEmpty()) {
+            "$fen|$mode|$playStyle|$moveTimeMs|${posState.historyTag}"
+        } else {
+            "$fen|$mode|$playStyle|$moveTimeMs"
+        }
 
         // Issue or deduplicate request ID up front so cache hits and forced moves also cancel stale searches
         val id = synchronized(reqLock) {
@@ -1083,16 +1378,23 @@ object FreedUciEngine {
             if (legalMoves.isEmpty()) return null
             if (legalMoves.size == 1) {
                 // Forced single legal move: return immediately without UCI pipe overhead
-                return SearchResult(move = legalMoves[0], hasScore = false, isForcedWin = false)
+                return SearchResult(
+                    move = legalMoves[0],
+                    hasScore = false,
+                    isForcedWin = false,
+                    isForcedSingle = true
+                )
             }
 
-            if (cacheable) {
-                getCachedResult(cacheKey)?.let { return it }
-                if (isPlayerTurn) {
-                    getPonderCachedResult(fen, mode, moveTimeMs)?.let { hit ->
+            getCachedResult(cacheKey)?.let { return it }
+            if (isPlayerTurn) {
+                getPonderCachedResult(fen, mode, playStyle, posState.historyTag, moveTimeMs)?.let { hit ->
+                    if (mode != "sharp-varied" || !hit.isBookHit) {
                         putCachedResult(cacheKey, hit)
-                        return hit
                     }
+                    lastPvAfterOurBoard = applyMove(snap, hit.move, isPlayerTurn = true)
+                    lastPvOppToken = hit.pvOppMove
+                    return hit
                 }
             }
 
@@ -1104,21 +1406,35 @@ object FreedUciEngine {
             return synchronized(this) {
                 if (id != latestReq.get()) return@synchronized null
                 if (cacheKey == doneKey && doneAtMs >= arrivedAtMs) return@synchronized doneResult
-                if (cacheable) {
-                    getCachedResult(cacheKey)?.let { return@synchronized it }
-                    if (isPlayerTurn) {
-                        getPonderCachedResult(fen, mode, moveTimeMs)?.let { hit ->
-                            doneKey = cacheKey
-                            doneResult = hit
-                            doneAtMs = SystemClock.elapsedRealtime()
+                getCachedResult(cacheKey)?.let { return@synchronized it }
+                if (isPlayerTurn) {
+                    getPonderCachedResult(fen, mode, playStyle, posState.historyTag, moveTimeMs)?.let { hit ->
+                        doneKey = cacheKey
+                        doneResult = hit
+                        doneAtMs = SystemClock.elapsedRealtime()
+                        if (mode != "sharp-varied" || !hit.isBookHit) {
                             putCachedResult(cacheKey, hit)
-                            return@synchronized hit
                         }
+                        lastPvAfterOurBoard = applyMove(snap, hit.move, isPlayerTurn = true)
+                        lastPvOppToken = hit.pvOppMove
+                        return@synchronized hit
                     }
                 }
                 var result =
                     if (isReady()) {
-                        runSearchOnce(snap, isPlayerTurn, moveTimeMs, id, fen, posState.positionCmd, mode, legalMoves)
+                        runSearchOnce(
+                            board = snap,
+                            isPlayerTurn = isPlayerTurn,
+                            moveTimeMs = moveTimeMs,
+                            reqId = id,
+                            fen = fen,
+                            positionCmd = posState.positionCmd,
+                            mode = mode,
+                            legalMoves = legalMoves,
+                            isPonderSearch = false,
+                            softTimeMs = softTimeMs,
+                            playStyle = playStyle
+                        )
                     } else {
                         null
                     }
@@ -1131,7 +1447,19 @@ object FreedUciEngine {
                         histLastTurn = isPlayerTurn
                         histFenCounts[fen] = 1
                     }
-                    result = runSearchOnce(snap, isPlayerTurn, moveTimeMs, id, fen, "position fen $fen", mode, legalMoves)
+                    result = runSearchOnce(
+                        board = snap,
+                        isPlayerTurn = isPlayerTurn,
+                        moveTimeMs = moveTimeMs,
+                        reqId = id,
+                        fen = fen,
+                        positionCmd = "position fen $fen",
+                        mode = mode,
+                        legalMoves = legalMoves,
+                        isPonderSearch = false,
+                        softTimeMs = softTimeMs,
+                        playStyle = playStyle
+                    )
                 }
                 if (id == latestReq.get() && !isReady()) rebootInBackground()
                 val valid = result?.takeIf { id == latestReq.get() }
@@ -1139,7 +1467,11 @@ object FreedUciEngine {
                     doneKey = cacheKey
                     doneResult = valid
                     doneAtMs = SystemClock.elapsedRealtime()
-                    if (cacheable) putCachedResult(cacheKey, valid)
+                    if (mode != "sharp-varied" || !valid.isBookHit) putCachedResult(cacheKey, valid)
+                    if (isPlayerTurn) {
+                        lastPvAfterOurBoard = applyMove(snap, valid.move, isPlayerTurn = true)
+                        lastPvOppToken = valid.pvOppMove
+                    }
                 }
                 valid
             }
@@ -1147,6 +1479,54 @@ object FreedUciEngine {
             playerSearchCount.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
         }
     }
+
+    private fun matchUciTokenToLegalMove(
+        tok: String,
+        board: Array<IntArray>,
+        legalMoves: List<MakhosEngine.Move>
+    ): MakhosEngine.Move? {
+        val isCapture = tok.contains('x') || tok.contains('X')
+        val rawParts = tok.split('-', 'x', 'X')
+        val parts = rawParts.mapNotNull { it.toIntOrNull() }
+        if (parts.size != rawParts.size || parts.size < 2 || parts.any { it !in 1..32 }) {
+            return null
+        }
+        val path = parts.map { sqToRC(it) }
+        val fromSq = path.firstOrNull() ?: return null
+        val toSq = path.lastOrNull() ?: return null
+        val parsedCaptures = ArrayList<Pair<Int, Int>>()
+        val capturedSet = HashSet<Pair<Int, Int>>()
+        if (isCapture) {
+            for (i in 0 until path.size - 1) {
+                val (r1, c1) = path[i]
+                val (r2, c2) = path[i + 1]
+                if (kotlin.math.abs(r2 - r1) != kotlin.math.abs(c2 - c1)) continue
+                val dr = Integer.signum(r2 - r1)
+                val dc = Integer.signum(c2 - c1)
+                var cr = r1 + dr
+                var cc = c1 + dc
+                while (cr in 0..7 && cc in 0..7 && (cr != r2 || cc != c2)) {
+                    val cur = cr to cc
+                    if (cur != fromSq && !capturedSet.contains(cur) && board[cr][cc] != MakhosEngine.EMPTY) {
+                        parsedCaptures.add(cur)
+                        capturedSet.add(cur)
+                        break
+                    }
+                    cr += dr
+                    cc += dc
+                }
+            }
+        }
+        val candidates = legalMoves.filter {
+            it.fromRow == fromSq.first && it.fromCol == fromSq.second &&
+                it.toRow == toSq.first && it.toCol == toSq.second
+        }
+        val parsedSet = parsedCaptures.toSet()
+        return candidates.firstOrNull { it.path == path }
+            ?: candidates.firstOrNull { it.captures.toSet() == parsedSet }
+            ?: (if (candidates.size == 1 && isCapture == candidates[0].captures.isNotEmpty()) candidates[0] else null)
+    }
+
     private fun runSearchOnce(
         board: Array<IntArray>,
         isPlayerTurn: Boolean,
@@ -1156,7 +1536,9 @@ object FreedUciEngine {
         positionCmd: String,
         mode: String,
         legalMoves: List<MakhosEngine.Move>,
-        isPonderSearch: Boolean = false
+        isPonderSearch: Boolean = false,
+        softTimeMs: Long = 0L,
+        playStyle: String = currentPlayStyle
     ): SearchResult? {
         if (!isReady()) return null
         val w = writer ?: return null
@@ -1178,6 +1560,10 @@ object FreedUciEngine {
                 setOpt(w, "BookMode", mode)
                 appliedBookMode = mode
             }
+            if (options.contains("PlayStyle") && playStyle != appliedPlayStyle) {
+                setOpt(w, "PlayStyle", playStyle)
+                appliedPlayStyle = playStyle
+            }
 
             synchronized(w) {
                 activeSearchReq = reqId
@@ -1186,6 +1572,10 @@ object FreedUciEngine {
                 w.write(positionCmd)
                 w.write("\ngo movetime ")
                 w.write(moveTimeMs.toString())
+                if (softTimeMs in 1L until moveTimeMs && options.contains("PlayStyle")) {
+                    w.write(" softtime ")
+                    w.write(softTimeMs.toString())
+                }
                 w.write("\n")
                 if (reqId != latestReq.get()) {
                     w.write("stop\n")
@@ -1219,6 +1609,8 @@ object FreedUciEngine {
             var bookHit = false
             var tbDecisive = 0L
             var maxDepthSeen = 0
+            var lastPvOpp: String? = null
+            var candsList: List<String> = emptyList()
             val deadline = SystemClock.elapsedRealtime() + moveTimeMs + 900L
             try {
                 while (SystemClock.elapsedRealtime() < deadline) {
@@ -1260,6 +1652,11 @@ object FreedUciEngine {
                                 }
                             } else if (msg.startsWith("book hit")) {
                                 bookHit = true
+                            } else if (msg.startsWith("cands ")) {
+                                val toks = msg.removePrefix("cands ").trim().split(' ').filter { it.isNotEmpty() }
+                                if (toks.isNotEmpty()) {
+                                    candsList = toks
+                                }
                             } else if (msg.startsWith("tablebase ")) {
                                 // "tablebase probes N draws N decisive N errors N" is a statistics line, not a failure
                                 val toks = msg.split(' ')
@@ -1287,6 +1684,13 @@ object FreedUciEngine {
                                     hasScore = true
                                     // Freed V3 official proven-win band (freed_uci.c: score >= 400000 == WDL WIN)
                                     cpForcedWin = (cp >= 400000)
+                                }
+                            }
+                            val pvIdx = trimmed.indexOf(" pv ")
+                            if (pvIdx >= 0) {
+                                val pvToks = trimmed.substring(pvIdx + 4).trim().split(' ')
+                                if (pvToks.size >= 2 && pvToks[1].isNotEmpty()) {
+                                    lastPvOpp = pvToks[1]
                                 }
                             }
                         }
@@ -1385,54 +1789,10 @@ object FreedUciEngine {
                 else -> lastScore
             }
 
-            val isCapture = tok.contains('x') || tok.contains('X')
-            val rawParts = tok.split('-', 'x', 'X')
-            val parts = rawParts.mapNotNull { it.toIntOrNull() }
-            if (parts.size != rawParts.size || parts.size < 2 || parts.any { it !in 1..32 }) {
-                Log.w(TAG, "Freed malformed bestmove '$tok' for fen=$fen")
+            val matched = matchUciTokenToLegalMove(tok, board, legalMoves) ?: run {
+                Log.w(TAG, "Freed illegal/malformed bestmove '$tok' for fen=$fen")
                 return null
             }
-
-            val path = parts.map { sqToRC(it) }
-            val fromSq = path.first()
-            val toSq = path.last()
-            val parsedCaptures = ArrayList<Pair<Int, Int>>()
-            val capturedSet = HashSet<Pair<Int, Int>>()
-            if (isCapture) {
-                for (i in 0 until path.size - 1) {
-                    val (r1, c1) = path[i]
-                    val (r2, c2) = path[i + 1]
-                    if (kotlin.math.abs(r2 - r1) != kotlin.math.abs(c2 - c1)) continue
-                    val dr = Integer.signum(r2 - r1)
-                    val dc = Integer.signum(c2 - c1)
-                    var cr = r1 + dr
-                    var cc = c1 + dc
-                    while (cr in 0..7 && cc in 0..7 && (cr != r2 || cc != c2)) {
-                        val cur = cr to cc
-                        if (cur != fromSq && !capturedSet.contains(cur) && board[cr][cc] != MakhosEngine.EMPTY) {
-                            parsedCaptures.add(cur)
-                            capturedSet.add(cur)
-                            break
-                        }
-                        cr += dr
-                        cc += dc
-                    }
-                }
-            }
-
-            // Cross-check against legal moves; match exact path first so path and captures always agree
-            val candidates = legalMoves.filter {
-                it.fromRow == fromSq.first && it.fromCol == fromSq.second &&
-                    it.toRow == toSq.first && it.toCol == toSq.second
-            }
-            val parsedSet = parsedCaptures.toSet()
-            val matched = candidates.firstOrNull { it.path == path }
-                ?: candidates.firstOrNull { it.captures.toSet() == parsedSet }
-                ?: (if (candidates.size == 1 && isCapture == candidates[0].captures.isNotEmpty()) candidates[0] else null)
-                ?: run {
-                    Log.w(TAG, "Freed illegal/ambiguous bestmove '$tok' for fen=$fen")
-                    return null
-                }
 
             val move = MakhosEngine.Move(
                 fromRow = matched.fromRow,
@@ -1448,8 +1808,15 @@ object FreedUciEngine {
             val rootTbMax = if (activeTbTag == "TB6") 6 else 5
             val tbHit = !bookHit && (
                 (pieceCount <= rootTbMax && (hasExactWdl || tbDecisive > 0L || maxDepthSeen <= 1)) ||
+                (pieceCount == rootTbMax + 1 && maxDepthSeen <= 1 && (wdlOutcome == "WIN" || wdlOutcome == "DRAW" || wdlOutcome == "LOSS")) ||
                 (pieceCount <= rootTbMax + 2 && hasExactWdl && tbDecisive > 0L)
             )
+            val absScore = kotlin.math.abs(finalScore)
+            val dtmPlies = when {
+                absScore >= 900_000 -> (1_000_000 - absScore).coerceAtLeast(1)
+                absScore in 400_000..500_000 -> (500_000 - absScore).coerceAtLeast(1)
+                else -> 0
+            }
             SearchResult(
                 move = move,
                 hasScore = hasScore,
@@ -1457,7 +1824,11 @@ object FreedUciEngine {
                 evalCp = finalScore,
                 isBookHit = bookHit,
                 isTbHit = tbHit,
-                wdlOutcome = wdlOutcome
+                wdlOutcome = wdlOutcome,
+                depth = maxDepthSeen,
+                dtmPlies = dtmPlies,
+                pvOppMove = lastPvOpp,
+                rootCandidates = candsList
             )
         } catch (e: Exception) {
             Log.e(TAG, "Freed UCI search error", e)

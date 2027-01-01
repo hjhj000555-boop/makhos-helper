@@ -3,6 +3,8 @@ name: Build Makhos Helper APK
 on:
   push:
     branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -23,7 +25,7 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Clone Freed V3.0.0, patch TB5/TB6 auto-support, and build arm64-v8a NNUE binary
+      - name: Clone Freed V3.0.0, patch TB5/TB6 + PlayStyle + SoftTime + Cands, and build arm64-v8a NNUE binary
         run: |
           set -e
           NDK="${ANDROID_NDK_LATEST_HOME:-}"
@@ -52,11 +54,42 @@ jobs:
           git reset -q --hard
           git checkout -q d0edad79bdbcef0e872e2f192b0fe05974638033
 
-          # Enable Clockless TB2-TB6 auto-detection (tries TB6 first, falls back cleanly to bundled TB5);
-          # probes full TB6 (<=8 pieces) or TB5 (<=7 pieces) in endgame and RAM-resident TB2-TB4 in midgame.
+          # Patch 1: Optimize TB mmap paging (pre-fault compact TB2-TB4 <= 2 MiB; disable read-ahead on large TB5/TB6)
+          python3 - << 'PYEOF'
+          p = "native/makhos_tbc_probe.c"
+          s = open(p, encoding="utf-8").read()
+          old_mmap = (
+              "    void *mapped = mmap(NULL, (size_t)info.st_size, PROT_READ, MAP_PRIVATE, file, 0);\n"
+              "    if (mapped == MAP_FAILED) {\n"
+              "        close(file);\n"
+              "        return MK_EG_IO;\n"
+              "    }"
+          )
+          new_mmap = old_mmap + (
+              "\n"
+              "#if defined(MADV_WILLNEED) && defined(MADV_RANDOM)\n"
+              "    if ((size_t)info.st_size <= (size_t)(2U * 1024U * 1024U)) {\n"
+              "        (void)madvise(mapped, (size_t)info.st_size, MADV_WILLNEED);\n"
+              "    } else {\n"
+              "        (void)madvise(mapped, (size_t)info.st_size, MADV_RANDOM);\n"
+              "    }\n"
+              "#endif"
+          )
+          assert old_mmap in s, "tbc_map mmap block not found"
+          open(p, "w", encoding="utf-8").write(s.replace(old_mmap, new_mmap, 1))
+          PYEOF
+          grep -q 'MADV_RANDOM' native/makhos_tbc_probe.c
+
+          # Patch 2: Clockless TB2-TB6 auto-detection, PlayStyle, softtime, practical trap/swindle TB root, and MKNNUE9 root candidates
           python3 - << 'PYEOF'
           p = "native/freed_uci.c"
           s = open(p, encoding="utf-8").read()
+
+          old_book_mode = "    FreedBookMode book_mode;"
+          new_book_mode = "    FreedBookMode book_mode;\n    int play_style;"
+          assert old_book_mode in s, "book_mode field not found"
+          s = s.replace(old_book_mode, new_book_mode, 1)
+
           old_struct = "    bool tbc_verified;"
           new_struct = "    bool tbc_verified;\n    uint32_t tbc_max_pieces;"
           assert old_struct in s, "tbc_verified field not found"
@@ -112,9 +145,383 @@ jobs:
           assert old_attach in s, "attach_active_tb max_pieces not found"
           s = s.replace(old_attach, new_attach, 1)
 
+          # Add MKNNUE9 child pressure helper + top-4 root candidates emitter right before wdl_text_for_search
+          old_wdl_fn = "static const char *wdl_text_for_search(FreedUciSession *s, Position root, FreedRulesProfile rules,"
+          cands_helpers = (
+              "static int eval_child_pressure_cp(FreedUciSession *s, Position child) {\n"
+              "    if (s->ops->evaluate == NULL || (s->ops->nnue_compiled && !s->nnue_loaded)) return 0;\n"
+              "    int sc = 0;\n"
+              "    if (s->ops->evaluate(child.red, child.black, child.kings, (int)child.turn,\n"
+              "                         (int)child.reversible_plies, &sc) != 0) {\n"
+              "        return 0;\n"
+              "    }\n"
+              "    int cp = -sc;\n"
+              "    if (cp > 4000) cp = 4000;\n"
+              "    if (cp < -4000) cp = -4000;\n"
+              "    return cp;\n"
+              "}\n\n"
+              "static void emit_root_candidates(FreedUciSession *s, Position root, const char *best_mv) {\n"
+              "    if (best_mv == NULL || best_mv[0] == '\\0' || strcmp(best_mv, \"(none)\") == 0) return;\n"
+              "    MoveList *legal = calloc(1U, sizeof(*legal));\n"
+              "    if (legal == NULL) return;\n"
+              "    s->ops->legal_moves(root, legal);\n"
+              "    if (legal->count <= 1U) {\n"
+              "        free(legal);\n"
+              "        return;\n"
+              "    }\n"
+              "    char top_mv[3][96];\n"
+              "    int top_sc[3] = {-2000000000, -2000000000, -2000000000};\n"
+              "    int top_cnt = 0;\n"
+              "    for (uint32_t i = 0U; i < legal->count; ++i) {\n"
+              "        const Move *m = &legal->moves[i];\n"
+              "        char mv_text[96];\n"
+              "        freed_format_move(m, mv_text, sizeof(mv_text));\n"
+              "        if (mv_text[0] == '\\0' || strcmp(mv_text, best_mv) == 0) continue;\n"
+              "        int sc = (int)m->capture_count * 180 + (m->promotes ? 220 : 0) +\n"
+              "                 eval_child_pressure_cp(s, m->next);\n"
+              "        int ins = top_cnt < 3 ? top_cnt : -1;\n"
+              "        if (ins < 0 && sc > top_sc[2]) ins = 2;\n"
+              "        if (ins >= 0) {\n"
+              "            if (top_cnt < 3) ++top_cnt;\n"
+              "            int pos = ins;\n"
+              "            while (pos > 0 && sc > top_sc[pos - 1]) {\n"
+              "                top_sc[pos] = top_sc[pos - 1];\n"
+              "                memcpy(top_mv[pos], top_mv[pos - 1], sizeof(top_mv[pos]));\n"
+              "                --pos;\n"
+              "            }\n"
+              "            top_sc[pos] = sc;\n"
+              "            memcpy(top_mv[pos], mv_text, sizeof(top_mv[pos]));\n"
+              "        }\n"
+              "    }\n"
+              "    free(legal);\n"
+              "    if (top_cnt == 1) {\n"
+              "        uci_send(s, \"info string cands %s %s\", best_mv, top_mv[0]);\n"
+              "    } else if (top_cnt == 2) {\n"
+              "        uci_send(s, \"info string cands %s %s %s\", best_mv, top_mv[0], top_mv[1]);\n"
+              "    } else if (top_cnt >= 3) {\n"
+              "        uci_send(s, \"info string cands %s %s %s %s\", best_mv, top_mv[0], top_mv[1], top_mv[2]);\n"
+              "    }\n"
+              "}\n\n"
+          )
+          assert old_wdl_fn in s, "wdl_text_for_search anchor not found"
+          s = s.replace(old_wdl_fn, cands_helpers + old_wdl_fn, 1)
+
+          old_worker_bm = (
+              "        char best_buf[96];\n"
+              "        freed_format_packed_move(&result.best_move, best_buf, sizeof(best_buf));\n"
+              "        uci_send(s, \"bestmove %s\", best_buf[0] != '\\0' ? best_buf : \"(none)\");"
+          )
+          new_worker_bm = (
+              "        char best_buf[96];\n"
+              "        freed_format_packed_move(&result.best_move, best_buf, sizeof(best_buf));\n"
+              "        if (best_buf[0] != '\\0') emit_root_candidates(s, job->root, best_buf);\n"
+              "        uci_send(s, \"bestmove %s\", best_buf[0] != '\\0' ? best_buf : \"(none)\");"
+          )
+          assert old_worker_bm in s, "search_worker_main bestmove block not found"
+          s = s.replace(old_worker_bm, new_worker_bm, 1)
+
+          old_uci_tb = '    uci_send(s, "option name ClocklessTbDir type string default <empty>");'
+          new_uci_tb = (
+              '    uci_send(s, "option name ClocklessTbDir type string default <empty>");\n'
+              '    uci_send(s, "option name PlayStyle type combo default fast var fast var trap var balanced");'
+          )
+          assert old_uci_tb in s, "cmd_uci ClocklessTbDir option not found"
+          s = s.replace(old_uci_tb, new_uci_tb, 1)
+
+          old_unk_opt = '    uci_send(s, "info string error: unknown option %s", orig_name);'
+          new_playstyle_opt = (
+              '    if (strcmp(opt_name, "playstyle") == 0) {\n'
+              '        str_tolower_inplace(val);\n'
+              '        if (strcmp(val, "fast") == 0) {\n'
+              '            s->play_style = 0;\n'
+              '            uci_send(s, "info string playstyle fast");\n'
+              '        } else if (strcmp(val, "trap") == 0) {\n'
+              '            s->play_style = 1;\n'
+              '            uci_send(s, "info string playstyle trap");\n'
+              '        } else if (strcmp(val, "balanced") == 0) {\n'
+              '            s->play_style = 2;\n'
+              '            uci_send(s, "info string playstyle balanced");\n'
+              '        } else {\n'
+              '            uci_send(s, "info string error: PlayStyle must be one of fast, trap, balanced");\n'
+              '        }\n'
+              '        return;\n'
+              '    }\n'
+              '    uci_send(s, "info string error: unknown option %s", orig_name);'
+          )
+          assert old_unk_opt in s, "cmd_setoption unknown option anchor not found"
+          s = s.replace(old_unk_opt, new_playstyle_opt, 1)
+
+          old_go_vars = (
+              "    bool has_depth = false, has_movetime = false, has_btime = false, has_wtime = false;\n"
+              "    bool has_binc = false, has_winc = false, has_mtg = false, has_nodes = false;\n"
+              "    int64_t depth = 0, movetime = 0, btime = 0, wtime = 0, binc = 0, winc = 0, mtg = 0, nodes = 0;"
+          )
+          new_go_vars = (
+              "    bool has_depth = false, has_movetime = false, has_softtime = false, has_btime = false, has_wtime = false;\n"
+              "    bool has_binc = false, has_winc = false, has_mtg = false, has_nodes = false;\n"
+              "    int64_t depth = 0, movetime = 0, softtime = 0, btime = 0, wtime = 0, binc = 0, winc = 0, mtg = 0, nodes = 0;"
+          )
+          assert old_go_vars in s, "parse_go_limits vars not found"
+          s = s.replace(old_go_vars, new_go_vars, 1)
+
+          old_go_mt = (
+              '        } else if (strcmp(tok, "movetime") == 0) {\n'
+              '            if (!parse_int_strict(arg, 0, 3600000, &v)) {\n'
+              '                snprintf(err, err_size, "movetime needs a non-negative integer");\n'
+              '                return false;\n'
+              '            }\n'
+              '            has_movetime = true;\n'
+              '            movetime = v;'
+          )
+          new_go_mt = old_go_mt + (
+              '\n'
+              '        } else if (strcmp(tok, "softtime") == 0) {\n'
+              '            if (!parse_int_strict(arg, 0, 3600000, &v)) {\n'
+              '                snprintf(err, err_size, "softtime needs a non-negative integer");\n'
+              '                return false;\n'
+              '            }\n'
+              '            has_softtime = true;\n'
+              '            softtime = v;'
+          )
+          assert old_go_mt in s, "parse_go_limits movetime branch not found"
+          s = s.replace(old_go_mt, new_go_mt, 1)
+
+          old_go_assign = (
+              "    if (has_movetime) {\n"
+              "        time_ms = (int)movetime;\n"
+              "    } else if (has_own_time) {"
+          )
+          new_go_assign = (
+              "    if (has_movetime) {\n"
+              "        time_ms = (int)movetime;\n"
+              "        if (has_softtime && softtime > 0) {\n"
+              "            soft_ms = (int)(softtime < movetime ? softtime : movetime);\n"
+              "        }\n"
+              "    } else if (has_own_time) {"
+          )
+          assert old_go_assign in s, "parse_go_limits assign block not found"
+          s = s.replace(old_go_assign, new_go_assign, 1)
+
+          # Practical Trap / Swindle / Dominance TB root selector (strictly preserves exact WDL tier)
+          old_tb_choose = (
+              "static bool clockless_root_choose(FreedUciSession *s, const MoveList *legal, int rep_limit,\n"
+              "                                  char *best_notation, size_t best_size, int *best_score,\n"
+              "                                  int *best_outcome, int *best_dist, uint64_t *out_probes) {\n"
+              "    MoveList *child_moves = calloc(1U, sizeof(*child_moves));\n"
+              "    MoveList *reply_moves = calloc(1U, sizeof(*reply_moves));\n"
+              "    if (child_moves == NULL || reply_moves == NULL) {\n"
+              "        free(child_moves);\n"
+              "        free(reply_moves);\n"
+              "        return false;\n"
+              "    }\n"
+              "    uint64_t probes = 0U;\n"
+              "    bool have_best = false;\n"
+              "    int b_tier = -1;\n"
+              "    int b_sub = 0;\n"
+              "    int b_chances = -1;\n"
+              "    int b_outcome = 0;\n"
+              "    int b_dist = 0;\n"
+              "    char b_mv[96] = \"\";\n\n"
+              "    for (uint32_t i = 0U; i < legal->count; ++i) {\n"
+              "        const Move *m = &legal->moves[i];\n"
+              "        int outcome = 0;\n"
+              "        int dist = 0;\n"
+              "        if (clockless_child_value(s, m->next, rep_limit, child_moves, &outcome, &dist, &probes) !=\n"
+              "            0) {\n"
+              "            free(child_moves);\n"
+              "            free(reply_moves);\n"
+              "            return false;\n"
+              "        }\n"
+              "        int chances = 0;\n"
+              "        if (outcome != 1 && child_moves->count > 0U) {\n"
+              "            uint32_t child_rep = history_lookup(&s->history, m->next) + 1U;\n"
+              "            bool child_term = (rep_limit > 0 && child_rep >= (uint32_t)rep_limit);\n"
+              "            if (!child_term) {\n"
+              "                for (uint32_t j = 0U; j < child_moves->count; ++j) {\n"
+              "                    int r_outcome = 0;\n"
+              "                    int r_dist = 0;\n"
+              "                    if (clockless_child_value(s, child_moves->moves[j].next, rep_limit, reply_moves,\n"
+              "                                              &r_outcome, &r_dist, &probes) != 0) {\n"
+              "                        free(child_moves);\n"
+              "                        free(reply_moves);\n"
+              "                        return false;\n"
+              "                    }\n"
+              "                    if (r_outcome == -1 || (outcome == -1 && r_outcome == 0)) {\n"
+              "                        ++chances;\n"
+              "                    }\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "        int tier = outcome == 1 ? 2 : (outcome == 0 ? 1 : 0);\n"
+              "        int sub = outcome == 1 ? -dist : (outcome == -1 ? dist : 0);\n"
+              "        char mv_text[96];\n"
+              "        freed_format_move(m, mv_text, sizeof(mv_text));\n"
+              "        bool better = !have_best;\n"
+              "        if (!better) {\n"
+              "            if (tier != b_tier) {\n"
+              "                better = tier > b_tier;\n"
+              "            } else if (sub != b_sub) {\n"
+              "                better = sub > b_sub;\n"
+              "            } else if (chances != b_chances) {\n"
+              "                better = chances > b_chances;\n"
+              "            } else {\n"
+              "                better = strcmp(mv_text, b_mv) > 0;\n"
+              "            }\n"
+              "        }\n"
+              "        if (better) {\n"
+              "            have_best = true;\n"
+              "            b_tier = tier;\n"
+              "            b_sub = sub;\n"
+              "            b_chances = chances;\n"
+              "            b_outcome = outcome;\n"
+              "            b_dist = dist;\n"
+              "            snprintf(b_mv, sizeof(b_mv), \"%s\", mv_text);\n"
+              "        }\n"
+              "    }"
+          )
+          new_tb_choose = (
+              "static bool clockless_root_choose(FreedUciSession *s, const MoveList *legal, int rep_limit,\n"
+              "                                  char *best_notation, size_t best_size, int *best_score,\n"
+              "                                  int *best_outcome, int *best_dist, uint64_t *out_probes) {\n"
+              "    (void)ensure_nnue_loaded(s, false);\n"
+              "    MoveList *child_moves = calloc(1U, sizeof(*child_moves));\n"
+              "    MoveList *reply_moves = calloc(1U, sizeof(*reply_moves));\n"
+              "    if (child_moves == NULL || reply_moves == NULL) {\n"
+              "        free(child_moves);\n"
+              "        free(reply_moves);\n"
+              "        return false;\n"
+              "    }\n"
+              "    uint64_t probes = 0U;\n"
+              "    bool have_best = false;\n"
+              "    int b_tier = -1;\n"
+              "    int b_sub = 0;\n"
+              "    int b_pressure = -2000000000;\n"
+              "    int b_outcome = 0;\n"
+              "    int b_dist = 0;\n"
+              "    char b_mv[96] = \"\";\n\n"
+              "    for (uint32_t i = 0U; i < legal->count; ++i) {\n"
+              "        const Move *m = &legal->moves[i];\n"
+              "        int outcome = 0;\n"
+              "        int dist = 0;\n"
+              "        if (clockless_child_value(s, m->next, rep_limit, child_moves, &outcome, &dist, &probes) !=\n"
+              "            0) {\n"
+              "            free(child_moves);\n"
+              "            free(reply_moves);\n"
+              "            return false;\n"
+              "        }\n"
+              "        int opp_total = (int)child_moves->count;\n"
+              "        int win_blunders = 0;\n"
+              "        int draw_blunders = 0;\n"
+              "        int fastest_trap = 999;\n"
+              "        if (outcome != 1 && child_moves->count > 0U) {\n"
+              "            uint32_t child_rep = history_lookup(&s->history, m->next) + 1U;\n"
+              "            bool child_term = (rep_limit > 0 && child_rep >= (uint32_t)rep_limit);\n"
+              "            if (!child_term) {\n"
+              "                for (uint32_t j = 0U; j < child_moves->count; ++j) {\n"
+              "                    int r_outcome = 0;\n"
+              "                    int r_dist = 0;\n"
+              "                    if (clockless_child_value(s, child_moves->moves[j].next, rep_limit, reply_moves,\n"
+              "                                              &r_outcome, &r_dist, &probes) != 0) {\n"
+              "                        free(child_moves);\n"
+              "                        free(reply_moves);\n"
+              "                        return false;\n"
+              "                    }\n"
+              "                    if (r_outcome == -1) {\n"
+              "                        ++win_blunders;\n"
+              "                        if (r_dist > 0 && r_dist < fastest_trap) fastest_trap = r_dist;\n"
+              "                    } else if (outcome == -1 && r_outcome == 0) {\n"
+              "                        ++draw_blunders;\n"
+              "                    }\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "        int nnue_cp = eval_child_pressure_cp(s, m->next);\n"
+              "        int tier = outcome == 1 ? 2 : (outcome == 0 ? 1 : 0);\n"
+              "        int sub = 0;\n"
+              "        int pressure = 0;\n"
+              "        if (outcome == 1) {\n"
+              "            sub = -dist;\n"
+              "            pressure = (int)m->capture_count * (s->play_style == 1 ? 900 : 300) -\n"
+              "                       opp_total * 250 + nnue_cp;\n"
+              "        } else if (outcome == 0) {\n"
+              "            int safe_replies = opp_total - win_blunders;\n"
+              "            if (safe_replies < 0) safe_replies = 0;\n"
+              "            sub = win_blunders > 0 ? 1 : 0;\n"
+              "            int trap_speed = (win_blunders > 0 && fastest_trap < 120)\n"
+              "                                 ? (120 - fastest_trap) * 25\n"
+              "                                 : 0;\n"
+              "            int style_bonus = (s->play_style == 1 && m->capture_count == 0) ? 450 : 0;\n"
+              "            pressure = ((win_blunders > 0 && safe_replies == 1) ? 50000 : 0) +\n"
+              "                       (win_blunders * 12000) / (safe_replies + 1) + win_blunders * 1500 +\n"
+              "                       trap_speed + style_bonus + nnue_cp;\n"
+              "        } else {\n"
+              "            int swindles = win_blunders + draw_blunders;\n"
+              "            int safe_wins = opp_total - swindles;\n"
+              "            if (safe_wins < 0) safe_wins = 0;\n"
+              "            sub = dist * 120 + ((swindles > 0 && safe_wins == 1) ? 4800 : 0) +\n"
+              "                  (win_blunders * 1800 + draw_blunders * 1100) / (safe_wins + 1);\n"
+              "            pressure = swindles * 500 - safe_wins * 120 + nnue_cp;\n"
+              "        }\n"
+              "        char mv_text[96];\n"
+              "        freed_format_move(m, mv_text, sizeof(mv_text));\n"
+              "        bool better = !have_best;\n"
+              "        if (!better) {\n"
+              "            if (tier != b_tier) {\n"
+              "                better = tier > b_tier;\n"
+              "            } else if (sub != b_sub) {\n"
+              "                better = sub > b_sub;\n"
+              "            } else if (pressure != b_pressure) {\n"
+              "                better = pressure > b_pressure;\n"
+              "            } else {\n"
+              "                better = strcmp(mv_text, b_mv) > 0;\n"
+              "            }\n"
+              "        }\n"
+              "        if (better) {\n"
+              "            have_best = true;\n"
+              "            b_tier = tier;\n"
+              "            b_sub = sub;\n"
+              "            b_pressure = pressure;\n"
+              "            b_outcome = outcome;\n"
+              "            b_dist = dist;\n"
+              "            snprintf(b_mv, sizeof(b_mv), \"%s\", mv_text);\n"
+              "        }\n"
+              "    }"
+          )
+          assert old_tb_choose in s, "clockless_root_choose block not found"
+          s = s.replace(old_tb_choose, new_tb_choose, 1)
+
+          old_book_bm = (
+              '            uci_send(s, "info string book hit mode %s sharp %.1f candidates %u", hit.mode_name,\n'
+              '                     hit.sharp_pressure, hit.candidates);\n'
+              '            uci_send(s, "bestmove %s", hit.notation);'
+          )
+          new_book_bm = (
+              '            uci_send(s, "info string book hit mode %s sharp %.1f candidates %u", hit.mode_name,\n'
+              '                     hit.sharp_pressure, hit.candidates);\n'
+              '            (void)ensure_nnue_loaded(s, false);\n'
+              '            emit_root_candidates(s, s->state, hit.notation);\n'
+              '            uci_send(s, "bestmove %s", hit.notation);'
+          )
+          assert old_book_bm in s, "book hit bestmove block not found"
+          s = s.replace(old_book_bm, new_book_bm, 1)
+
+          old_tb_bm = (
+              '                uci_send(s, "info string wdl %s", wdl);\n'
+              '                uci_send(s, "bestmove %s", best_mv);'
+          )
+          new_tb_bm = (
+              '                uci_send(s, "info string wdl %s", wdl);\n'
+              '                emit_root_candidates(s, s->state, best_mv);\n'
+              '                uci_send(s, "bestmove %s", best_mv);'
+          )
+          assert old_tb_bm in s, "tb root bestmove block not found"
+          s = s.replace(old_tb_bm, new_tb_bm, 1)
+
           open(p, "w", encoding="utf-8").write(s)
           PYEOF
           grep -q 'tbc_max_pieces' native/freed_uci.c
+          grep -q 'emit_root_candidates' native/freed_uci.c
+          grep -q 'has_softtime' native/freed_uci.c
 
           # Prevent Android 12 THP compaction stall on TT allocation and pre-allocate SMP/TT during isready warmup
           sed -i 's/#if defined(MADV_HUGEPAGE)/#if 0/' native/core/search_types.h
@@ -129,9 +536,9 @@ jobs:
           PYEOF
           grep -q 'warm_handle' native/freed_uci.c
 
-          # Flags mirror the upstream Makefile ARM64 path (no legacy V2 feature macros: freed_config.h rejects them).
+          # Flags mirror the upstream Makefile ARM64 path with Full LTO, hidden visibility, and strict -Werror.
           mkdir -p /tmp/freed_objs
-          BASE="-O3 -flto=thin -mllvm -align-all-functions=5 -std=c17 -fno-math-errno -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -Inative -fPIE"
+          BASE="-O3 -flto=full -fvisibility=hidden -fomit-frame-pointer -funroll-loops -ffunction-sections -fdata-sections -DNDEBUG -mllvm -align-all-functions=5 -std=c17 -fno-math-errno -Wall -Wextra -Werror -Wno-unused-function -D_GNU_SOURCE -Inative -fPIE"
           TIER="-DMAKHOS_NNUE_SEARCH_CANDIDATE=1 -DMAKHOS_NNUE_ALLOW_NON_AVX2=1 -DMAKHOS_USE_PEXT=0"
 
           "$CC" $BASE -march=armv8-a $TIER \
@@ -151,7 +558,7 @@ jobs:
 
           OUT="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$OUT"
-          "$CC" -O3 -flto=thin -fuse-ld=lld -fPIE -pie /tmp/freed_objs/*.o -o "$OUT/libfreed.so" -lm -ldl
+          "$CC" -O3 -flto=full -fvisibility=hidden -fuse-ld=lld -fPIE -pie -Wl,-O3,--gc-sections,--icf=safe /tmp/freed_objs/*.o -o "$OUT/libfreed.so" -lm -ldl
 
           # Host (x86-64) smoke-build of the very same patched tree, used by the next step to prove
           # that the NNUE model + book + TB5 load and that the engine returns a legal bestmove.
@@ -195,7 +602,7 @@ jobs:
           test -s app/src/main/assets/freed_tb5.dat
           ls -lh app/src/main/assets/ app/src/main/jniLibs/arm64-v8a/
 
-      - name: Smoke-test Freed V3 (NNUE + Book + TB5) on host build
+      - name: Smoke-test Freed V3 (NNUE + Book + TB5 + PlayStyle + SoftTime + Cands) on host build
         run: |
           set -e
           cp app/src/main/assets/freed_book.dat /tmp/freed_book.mkbook.gz
@@ -205,27 +612,31 @@ jobs:
             echo "setoption name Threads value 2"
             echo "setoption name Hash value 64"
             echo "setoption name Rules value invincible2"
+            echo "setoption name PlayStyle value trap"
             echo "setoption name NnueFile value $NNUE"
             echo "setoption name BookFile value /tmp/freed_book.mkbook.gz"
             echo "setoption name OwnBook value true"
             echo "setoption name ClocklessTbDir value /tmp/tb5"
             echo "isready"
             echo "position startpos"
-            echo "go movetime 250"
+            echo "go movetime 250 softtime 150"
             sleep 2
             echo "setoption name OwnBook value false"
             echo "position fen B:BM25,26,27,28,29,30,31,32:RM1,2,3,4,6,7,8,10"
-            echo "go depth 8"
+            echo "go movetime 250 softtime 150"
             sleep 3
             echo "position fen B:BK10,15:RK28"
-            echo "go movetime 250"
+            echo "go movetime 250 softtime 150"
             sleep 2
             echo "quit"
-          } | timeout 120 /tmp/freed_host_build/freed uci --skip-tb-verify > /tmp/smoke_out.txt 2>&1 || true
-          tail -50 /tmp/smoke_out.txt
+          } | timeout 120 /tmp/freed_host_build/freed --skip-tb-verify uci > /tmp/smoke_out.txt 2>&1 || true
+          tail -60 /tmp/smoke_out.txt
           grep -qi 'nnue loaded' /tmp/smoke_out.txt
           grep -qi 'clockless TB.*ready' /tmp/smoke_out.txt
+          grep -q 'verify skipped' /tmp/smoke_out.txt
+          grep -q 'info string playstyle trap' /tmp/smoke_out.txt
           grep -q 'info string book hit' /tmp/smoke_out.txt
+          grep -q 'info string cands ' /tmp/smoke_out.txt
           grep -q 'info string wdl WIN' /tmp/smoke_out.txt
           grep -q '^bestmove ' /tmp/smoke_out.txt
           if grep -q 'bestmove (none)' /tmp/smoke_out.txt; then echo "bestmove (none)"; exit 1; fi
@@ -238,4 +649,4 @@ jobs:
         with:
           name: MakhosHelper-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
-          
+

@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -48,13 +49,16 @@ class ScreenCaptureService : Service() {
         @Volatile
         var onStateChanged: ((Boolean) -> Unit)? = null
 
+        @Volatile
+        var onFramePublished: (() -> Unit)? = null
+
         private val mainHandler = Handler(Looper.getMainLooper())
 
         private fun notifyState(running: Boolean) {
             mainHandler.post { onStateChanged?.invoke(running) }
         }
 
-        private const val MIN_FRAME_MS = 33L
+        private const val MIN_FRAME_MS = 22L
         private val frameLock = Any()
         private var latestFrame: Bitmap? = null
         private var latestWidth = 0
@@ -78,6 +82,66 @@ class ScreenCaptureService : Service() {
                     out
                 } catch (_: Exception) {
                     null
+                }
+            }
+        }
+
+        fun copyLatestPixelsInto(dst: PixelFrame): Boolean {
+            synchronized(frameLock) {
+                val src = latestFrame ?: return false
+                val w = latestWidth
+                val h = src.height
+                if (src.isRecycled || w <= 0 || h <= 0) return false
+                return try {
+                    val need = w * h
+                    if (dst.pixels.size < need) {
+                        dst.pixels = IntArray(need)
+                    }
+                    src.getPixels(dst.pixels, 0, w, 0, 0, w, h)
+                    dst.width = w
+                    dst.height = h
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+
+        fun isLatestFrameOppRingOnly(): Boolean {
+            synchronized(frameLock) {
+                val src = latestFrame ?: return false
+                val w = latestWidth
+                val h = src.height
+                if (src.isRecycled || w <= h || h <= 0) return false
+                return try {
+                    fun sampleYellow(left: Float, top: Float, rectW: Float, rectH: Float): Float {
+                        val cols = 20
+                        val rows = 20
+                        var hits = 0
+                        var total = 0
+                        for (gy in 0 until rows) {
+                            val y = (top + rectH * (gy + 0.5f) / rows).toInt().coerceIn(0, h - 1)
+                            for (gx in 0 until cols) {
+                                val x = (left + rectW * (gx + 0.5f) / cols).toInt().coerceIn(0, w - 1)
+                                val p = src.getPixel(x, y)
+                                val r = Color.red(p)
+                                val g = Color.green(p)
+                                val b = Color.blue(p)
+                                if (r > 195 && g > 165 && b < 85 && (r - b) > 130 && (g - b) > 105) {
+                                    hits++
+                                }
+                                total++
+                            }
+                        }
+                        return if (total > 0) hits * 100f / total else 0f
+                    }
+                    val wf = w.toFloat()
+                    val hf = h.toFloat()
+                    val bot = sampleYellow(wf * 0.052f, hf * 0.865f, wf * 0.056f, hf * 0.118f)
+                    val top = sampleYellow(wf * 0.052f, hf * 0.020f, wf * 0.056f, hf * 0.125f)
+                    top >= 8f && bot < 2f
+                } catch (_: Exception) {
+                    false
                 }
             }
         }
@@ -219,7 +283,7 @@ class ScreenCaptureService : Service() {
 
         val notif = builder
             .setContentTitle("nxaim0zq • โหมดมหากษัตริย์")
-            .setContentText("กำลังอ่านกระดานเรียลไทม์ (30 FPS)")
+            .setContentText("กำลังอ่านกระดานเรียลไทม์ (45 FPS)")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()
@@ -370,6 +434,7 @@ class ScreenCaptureService : Service() {
             latestWidth = imgW
             frameSeq++
         }
+        onFramePublished?.invoke()
     }
 
     private fun releaseCaptureResources() {

@@ -81,10 +81,15 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
+            getPrefs().edit()
+                .putString(KEY_ACTIVE_GAME, "makhos")
+                .putString(KEY_THINK_SPEED, SPEED_BETTING)
+                .putBoolean(KEY_ASSISTANT_ENABLED, true)
+                .apply()
             ScreenCaptureService.start(this, result.resultCode, data, enableAssistant = true)
             Toast.makeText(
                 this,
-                "เปิดโหมดมหากษัตริย์เรียลไทม์แล้ว เข้าเกมได้เลยครับ",
+                "เปิดโหมดมหากษัตริย์เรียลไทม์ 45 FPS แล้ว เข้าเกมได้เลยครับ",
                 Toast.LENGTH_SHORT
             ).show()
         } else {
@@ -270,7 +275,7 @@ class MainActivity : AppCompatActivity() {
             iconBgHex = "#292214",
             iconColorHex = "#E5B84B",
             title = "หมากฮอสไทย (ราชันย์)",
-            subtitle = "Freed V3 AI • 3 สไตล์ + โหมดมหากษัตริย์เส้นบอกเรียลไทม์",
+            subtitle = "Freed V3 AI • Multi-Ponder + Smart Time + โหมดมหากษัตริย์ 45 FPS",
             badgeText = "พร้อมใช้งาน",
             isReady = true
         ) {
@@ -505,19 +510,19 @@ class MainActivity : AppCompatActivity() {
             container,
             MODE_FAST_WIN,
             "⚡ ปิดเกมไวเด็ดขาด (โหมดปัจจุบัน)",
-            "โหมดที่เล่นอยู่ตอนนี้ • ใช้ Freed V3 ตรงๆ ปิดเกมเร็วและชัวร์ 100%"
+            "Freed V3 เต็มกำลัง (Book คม + ปิดเกมไว) ชัวร์ 100%"
         )
         addModeOption(
             container,
             MODE_COMBO_TRAP,
-            "🔥 กินรวดเหนือชั้น (เก็บหมากเยอะ)",
-            "ไม่แลกหมาก 1-1 มั่วๆ วางช็อตกินรวดหลายต่อ เหลือหมากเยอะ ปิดเกมเหนือชั้น ชนะ 100%"
+            "🔥 กินรวดเหนือชั้น (วางกับดักกดดัน)",
+            "Practical Trap/Swindle กดดันคู่แข่งให้พลาดง่ายขึ้น (ไม่ลดความแม่นยำ ชนะ 100%)"
         )
         addModeOption(
             container,
             MODE_BALANCED,
             "⚖️ บาลานซ์คุมกระดาน (สมดุล)",
-            "รักษาหมากและคุมตำแหน่งสมดุลทั้งรุก-รับ ชนะ 100%"
+            "คุมกระดานเหนียวแน่น สมดุลทั้งรุก-รับ เปิดเกมปลอดภัย ชนะ 100%"
         )
 
         // Think Speed & Mode Selector (3 preset modes)
@@ -540,19 +545,19 @@ class MainActivity : AppCompatActivity() {
             container,
             SPEED_BETTING,
             "🎯 โหมดมหากษัตริย์ (เรียลไทม์ • เส้นบอก • ไร้เสียง)",
-            "จับภาพ 30 FPS • วาดลูกศรนำทางทันทีไม่มีเสียง • กดผ่านเส้นได้ • Freed V3 Adaptive 0.18–0.75 วิ"
+            "จับภาพ 45 FPS • Multi-Ponder คิดดักล่วงหน้า + Smart Time • ลูกศรนำทางทันทีไร้เสียง"
         )
         addSpeedOption(
             container,
             SPEED_BLITZ,
-            "⚡ เกมไว / บลิตซ์ (เสียงบอก • 0.28–0.8 วิ)",
-            "เหมาะกับเกม 1 นาทีแบบฟังเสียง • ออกเสียงไวไม่หมดเวลา + จับหมากพลาดลงโทษทันที"
+            "⚡ เกมไว / บลิตซ์ (เสียงบอก • Smart Time)",
+            "เหมาะกับเกม 1 นาทีแบบฟังเสียง • Multi-Ponder + ออกเสียงไวไม่หมดเวลา"
         )
         addSpeedOption(
             container,
             SPEED_MAX,
-            "🧠 คิดเต็มพลัง (เสียงบอก • 0.55–1.85 วิ)",
-            "เหมาะกับเกมเวลายาว • Freed V3 คิดลึกสุดขีด + จับหมากพลาดแล้วปิดเกมโหด"
+            "🧠 คิดเต็มพลัง (เสียงบอก • Deep Search)",
+            "เหมาะกับเกมเวลายาว • Freed V3 คิดลึกสุดขีด + Wave-2 Ponder ดักหลายตา"
         )
 
         addStatusPillToggle(container)
@@ -680,7 +685,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         })
         col.addView(TextView(this).apply {
-            text = "แสดงผลสั้นๆ เช่น TB5 WIN | K:1v1, +2.4 | K:2v1, BOOK • กดทะลุได้ ไม่บังหมาก"
+            text = "แสดงผลกระชับ เช่น TB6 WIN #11 · 3v2 K1:1, +1.8⚡ d24 · 7v6 • กดทะลุได้ ไม่บังหมาก"
             setTextColor(Color.parseColor("#9292A8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(3), 0, 0)
@@ -886,7 +891,7 @@ class MainActivity : AppCompatActivity() {
             toggleAssistantBtn.setTextColor(Color.WHITE)
             toggleAssistantBtn.background = roundBg("#DC2626", "#00000000", 16, 0)
             val captureTag = if (selectedSpeed == SPEED_BETTING) {
-                if (ScreenCaptureService.isRunning) " • 30 FPS ✓" else " • โหมดสำรอง 1 FPS"
+                if (ScreenCaptureService.isRunning) " • 45 FPS ✓" else " • โหมดสำรอง 1 FPS"
             } else {
                 ""
             }
@@ -918,8 +923,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun speedShortName(speed: String): String = when (speed) {
         SPEED_BETTING -> "มหากษัตริย์ (เส้นบอกเรียลไทม์)"
-        SPEED_MAX -> "คิดเต็มพลัง 0.55–1.85 วิ"
-        else -> "บลิตซ์ 0.28–0.8 วิ"
+        SPEED_MAX -> "คิดเต็มพลัง (Deep Search)"
+        else -> "บลิตซ์ (Smart Time)"
     }
 
     private fun isAccessibilityEnabled(): Boolean {
