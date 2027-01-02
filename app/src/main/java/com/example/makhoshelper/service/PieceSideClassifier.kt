@@ -23,6 +23,7 @@ class PieceSideClassifier(
     private val loadSkin: () -> String?,
     private val saveSkin: (String) -> Unit,
     private val isArrow: (Int, Int, Int) -> Boolean,
+    private val isArrowAt: ((Int, Int, Int, Int, Int) -> Boolean)? = null,
     private val clock: () -> Long = { SystemClock.uptimeMillis() }
 ) {
     companion object {
@@ -98,6 +99,11 @@ class PieceSideClassifier(
         return f
     }
 
+    private fun checkArrowPx(x: Int, y: Int, r: Int, g: Int, b: Int): Boolean {
+        val fn = isArrowAt
+        return if (fn != null) fn(x, y, r, g, b) else isArrow(r, g, b)
+    }
+
     fun feature(
         bmp: PixelFrame,
         cellX: Float,
@@ -110,6 +116,7 @@ class PieceSideClassifier(
         val hsv = FloatArray(3)
         val px = IntArray(GRID * GRID)
         val zone = IntArray(GRID * GRID)
+        val arrowHit = BooleanArray(GRID * GRID)
         var n = 0
         var arrowPx = 0
         for (gy in 0 until GRID) {
@@ -123,20 +130,25 @@ class PieceSideClassifier(
                 val x = (cellX + cellW * u).toInt().coerceIn(0, bmp.width - 1)
                 val y = (cellY + cellH * v).toInt().coerceIn(0, bmp.height - 1)
                 val p = bmp.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
                 px[n] = p
                 zone[n] = if (d2 <= INNER * INNER) 0 else BINS
-                if (isArrow(Color.red(p), Color.green(p), Color.blue(p))) arrowPx++
+                val hit = if (skipArrow) checkArrowPx(x, y, r, g, b) else isArrow(r, g, b)
+                arrowHit[n] = hit
+                if (hit) arrowPx++
                 n++
             }
         }
-        // ลูกศรพาดผ่านเพียงบางส่วนของหมาก: ตัดพิกเซลลูกศรทิ้งเสมอเพื่อไม่ให้สีฟ้า/ชมพูปนเข้าฮิสโตแกรม
+        // ลูกศรพาดผ่านหมาก: ตัดพิกเซลก้านลูกศร/เงา/จุดพักออกเสมอเพื่อไม่ให้สีฟ้า/ชมพู/เงาดำปนเข้าฮิสโตแกรม
         val dropArrow = skipArrow || (arrowPx > 0 && arrowPx * 2 < n)
         for (i in 0 until n) {
+            if (dropArrow && arrowHit[i]) continue
             val p = px[i]
             val r = Color.red(p)
             val g = Color.green(p)
             val b = Color.blue(p)
-            if (dropArrow && isArrow(r, g, b)) continue
             toHsv(r, g, b, hsv)
             addBin(hist, zone[i], hsv)
         }
@@ -145,7 +157,7 @@ class PieceSideClassifier(
             val off = z * BINS
             var sum = 0f
             for (i in 0 until BINS) sum += hist[off + i]
-            val minPx = if (z == 0) 12f else 30f
+            val minPx = if (z == 0) 10f else 24f
             if (sum < minPx) {
                 for (i in 0 until BINS) hist[off + i] = 0f
                 continue
@@ -153,6 +165,23 @@ class PieceSideClassifier(
             for (i in 0 until BINS) hist[off + i] = sqrt(hist[off + i] / sum * 0.5f)
         }
         return hist
+    }
+
+    /** อ่านฝั่งของหมากในช่องเดียวแบบไม่แก้สถานะภายใน ใช้แยกกรอบเขียว MINE vs OPP ในโหมดแนวตั้ง 2 ผู้เล่น */
+    fun classifyCellSideReadOnly(
+        bmp: PixelFrame,
+        cellX: Float,
+        cellY: Float,
+        cellW: Float,
+        cellH: Float,
+        skipArrow: Boolean
+    ): Int {
+        if (!ready) return 0
+        val f = feature(bmp, cellX, cellY, cellW, cellH, skipArrow)
+        var energy = 0f
+        for (v in f) energy += v * v
+        if (energy < 1e-4f) return 0
+        return sideOf(f)
     }
 
     fun looksKnown(f: FloatArray): Boolean {
@@ -168,6 +197,7 @@ class PieceSideClassifier(
      * @param visualKings   ช่องที่ตัวตรวจฮอสจากภาพบอกว่าเป็นฮอส (ไม่นับเป็นหมากธรรมดา)
      * @param ourIsOrange   หมากของเราเป็นสีส้มหรือไม่ (null = ไม่ทราบ)
      * @param colorVotes    +1 = ช่องนี้เป็นหมากสีส้ม, -1 = หมากสีขาว/เงิน, 0 = ไม่แน่ใจ
+     * @param allowGreenVeto อนุญาตให้กรอบเขียวสั่งสลับฝั่งได้หรือไม่ (ปิดในโหมดแนวตั้ง 2P เพราะฝั่งบนก็มีกรอบเขียว)
      */
     fun resolve(
         occ: List<Int>,
@@ -179,7 +209,8 @@ class PieceSideClassifier(
         ringOwner: Int = 0,
         visualKings: Set<Int> = emptySet(),
         ourIsOrange: Boolean? = null,
-        colorVotes: IntArray? = null
+        colorVotes: IntArray? = null,
+        allowGreenVeto: Boolean = true
     ): IntArray? {
         if (!readOnly) {
             val now = clock()
@@ -196,7 +227,7 @@ class PieceSideClassifier(
                 pendSince = now
             }
             val clean = occ.filter { it !in masked && feats[it] != null }
-            val ev = Evidence(brackets, goldBrackets, ringOwner, visualKings, ourIsOrange, colorVotes)
+            val ev = Evidence(brackets, goldBrackets, ringOwner, visualKings, ourIsOrange, colorVotes, allowGreenVeto)
 
             // เริ่มกระดานใหม่ (หรือสลับสีในเกม 2): ยืนยันฝั่งจากแถวบ้านทันทีในเฟรมแรกไม่ต้องรอ STABLE_MS
             val fullHomeLayout = clean.count { it / 8 <= 1 } >= 7 && clean.count { it / 8 >= 6 } >= 7
@@ -235,7 +266,8 @@ class PieceSideClassifier(
         val ringOwner: Int,
         val visualKings: Set<Int>,
         val ourIsOrange: Boolean?,
-        val colorVotes: IntArray?
+        val colorVotes: IntArray?,
+        val allowGreenVeto: Boolean = true
     )
 
     /** จำหน้าตาฮอสจากตำแหน่งที่ตัวติดตามฮอสยืนยันแล้ว (เฉพาะเฟรมที่นิ่งและไม่โดนลูกศรทับ) */
@@ -509,24 +541,26 @@ class PieceSideClassifier(
     ) {
         fun sideAt(k: Int): Int? = feats[k]?.let { sideOf(it) }
 
-        // 0) กรอบเขียว (ev.green) อยู่เหนือ if (confirmed) return: ไม่ผูกสีสกิน ทำงานได้แม้ confirmed == true
-        val marked = clean.filter { it in ev.green }
-        if (marked.isNotEmpty()) {
-            if (marked.any { sideAt(it) == MINE }) {
-                vetoSince = 0L
-                vetoHits = 0
+        // 0) กรอบเขียว (ev.green): อนุญาตให้แย้งเฉพาะโหมดแนวนอน 1P (ในโหมดแนวตั้ง 2P ผู้เล่นฝั่งบนก็มีกรอบเขียวในตาเขา)
+        if (ev.allowGreenVeto) {
+            val marked = clean.filter { it in ev.green }
+            if (marked.isNotEmpty()) {
+                if (marked.any { sideAt(it) == MINE }) {
+                    vetoSince = 0L
+                    vetoHits = 0
+                    return
+                }
+                if (vetoSince == 0L) vetoSince = now
+                vetoHits++
+                if (vetoHits >= 2 && now - vetoSince >= VETO_MS) {
+                    mine = opp.also { opp = mine }
+                    mineKing = oppKing.also { oppKing = mineKing }
+                    flipped = true
+                    vetoSince = 0L
+                    vetoHits = 0
+                }
                 return
             }
-            if (vetoSince == 0L) vetoSince = now
-            vetoHits++
-            if (vetoHits >= 2 && now - vetoSince >= VETO_MS) {
-                mine = opp.also { opp = mine }
-                mineKing = oppKing.also { oppKing = mineKing }
-                flipped = true
-                vetoSince = 0L
-                vetoHits = 0
-            }
-            return
         }
 
         // คง if (confirmed) return ก่อน gold และ colorVotes เพื่อไม่ให้สกินโทนอุ่นที่ยืนยันจากแถวบ้านแล้วโดนสลับฝั่ง
