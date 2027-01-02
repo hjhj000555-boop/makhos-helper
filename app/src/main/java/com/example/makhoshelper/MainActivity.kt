@@ -69,6 +69,11 @@ class MainActivity : AppCompatActivity() {
     private var statusPillCheck: TextView? = null
 
     private var showingMakhosPage = false
+    private val captureStateListener: (Boolean) -> Unit = {
+        if (!isFinishing && !isDestroyed) {
+            refreshUi()
+        }
+    }
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -81,17 +86,13 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
+            // Start ScreenCaptureService first so isStarting=true before prefsListener sees SPEED_BETTING;
+            // KEY_ASSISTANT_ENABLED=true is written by ScreenCaptureService once VirtualDisplay + ImageReader are running at 45 FPS.
+            ScreenCaptureService.start(this, result.resultCode, data, enableAssistant = true)
             getPrefs().edit()
                 .putString(KEY_ACTIVE_GAME, "makhos")
                 .putString(KEY_THINK_SPEED, SPEED_BETTING)
-                .putBoolean(KEY_ASSISTANT_ENABLED, true)
                 .apply()
-            ScreenCaptureService.start(this, result.resultCode, data, enableAssistant = true)
-            Toast.makeText(
-                this,
-                "เปิดโหมดมหากษัตริย์เรียลไทม์ 45 FPS แล้ว เข้าเกมได้เลยครับ",
-                Toast.LENGTH_SHORT
-            ).show()
         } else {
             Toast.makeText(
                 this,
@@ -125,6 +126,12 @@ class MainActivity : AppCompatActivity() {
         root.addView(hubScroll)
         root.addView(makhosScroll)
         setContentView(root)
+        ScreenCaptureService.addStateListener(captureStateListener)
+    }
+
+    override fun onDestroy() {
+        ScreenCaptureService.removeStateListener(captureStateListener)
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -134,13 +141,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        ScreenCaptureService.onStateChanged = { refreshUi() }
         refreshUi()
-    }
-
-    override fun onPause() {
-        ScreenCaptureService.onStateChanged = null
-        super.onPause()
     }
 
     @Deprecated("Deprecated in Java")
@@ -755,12 +756,16 @@ class MainActivity : AppCompatActivity() {
     private fun onSpeedOptionSelected(speedKey: String) {
         val prefs = getPrefs()
         val currentlyOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false)
-        if (currentlyOn && speedKey == SPEED_BETTING && !ScreenCaptureService.isRunning) {
+        if (currentlyOn && speedKey == SPEED_BETTING &&
+            !ScreenCaptureService.isRunning && !ScreenCaptureService.isStarting
+        ) {
             requestScreenCapturePermission()
             return
         }
         prefs.edit().putString(KEY_THINK_SPEED, speedKey).apply()
-        if (currentlyOn && speedKey != SPEED_BETTING && ScreenCaptureService.isRunning) {
+        if (currentlyOn && speedKey != SPEED_BETTING &&
+            (ScreenCaptureService.isRunning || ScreenCaptureService.isStarting)
+        ) {
             ScreenCaptureService.stop(this)
         }
         refreshUi()
@@ -787,7 +792,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun onToggleAssistantClicked() {
         val prefs = getPrefs()
-        val currentlyOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false)
+        val currentlyOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false) || ScreenCaptureService.isStarting
         val selectedSpeed = prefs.getString(KEY_THINK_SPEED, SPEED_BLITZ) ?: SPEED_BLITZ
 
         if (!currentlyOn) {
@@ -800,14 +805,18 @@ class MainActivity : AppCompatActivity() {
                 requestScreenCapturePermission()
                 return
             }
-            if (selectedSpeed != SPEED_BETTING && ScreenCaptureService.isRunning) {
+            if (selectedSpeed != SPEED_BETTING &&
+                (ScreenCaptureService.isRunning || ScreenCaptureService.isStarting)
+            ) {
                 ScreenCaptureService.stop(this)
             }
             prefs.edit()
                 .putString(KEY_ACTIVE_GAME, "makhos")
                 .putBoolean(KEY_ASSISTANT_ENABLED, true)
                 .apply()
-            Toast.makeText(this, "เปิดตัวช่วยหมากฮอสแล้ว เข้าเกมได้เลยครับ", Toast.LENGTH_SHORT).show()
+            if (selectedSpeed != SPEED_BETTING) {
+                Toast.makeText(this, "เปิดตัวช่วยหมากฮอสแล้ว เข้าเกมได้เลยครับ", Toast.LENGTH_SHORT).show()
+            }
         } else {
             prefs.edit()
                 .putBoolean(KEY_ASSISTANT_ENABLED, false)
@@ -824,9 +833,11 @@ class MainActivity : AppCompatActivity() {
         val isOn = prefs.getBoolean(KEY_ASSISTANT_ENABLED, false) && permOk
         val selectedMode = prefs.getString(KEY_MAKHOS_MODE, MODE_FAST_WIN) ?: MODE_FAST_WIN
         val selectedSpeed = prefs.getString(KEY_THINK_SPEED, SPEED_BLITZ) ?: SPEED_BLITZ
+        val isStartingCapture = selectedSpeed == SPEED_BETTING && ScreenCaptureService.isStarting && permOk
+        val activeOrStarting = isOn || isStartingCapture
 
         // Update Hub Page
-        if (isOn) {
+        if (activeOrStarting) {
             hubStatusText.text = "● กำลังทำงาน: หมากฮอสไทย (${modeShortName(selectedMode)} • ${speedShortName(selectedSpeed)})"
             hubStatusText.setTextColor(Color.parseColor("#34D399"))
             makhosHubBadge.text = "กำลังทำงาน"
@@ -886,12 +897,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Update Toggle Button
-        if (isOn) {
+        if (activeOrStarting) {
             toggleAssistantBtn.text = "■ หยุดตัวช่วย (กำลังทำงาน)"
             toggleAssistantBtn.setTextColor(Color.WHITE)
             toggleAssistantBtn.background = roundBg("#DC2626", "#00000000", 16, 0)
             val captureTag = if (selectedSpeed == SPEED_BETTING) {
-                if (ScreenCaptureService.isRunning) " • 45 FPS ✓" else " • โหมดสำรอง 1 FPS"
+                when {
+                    ScreenCaptureService.isRunning -> " • 45 FPS ✓"
+                    ScreenCaptureService.isStarting -> " • กำลังเปิด 45 FPS..."
+                    else -> " • โหมดสำรอง 1 FPS"
+                }
             } else {
                 ""
             }

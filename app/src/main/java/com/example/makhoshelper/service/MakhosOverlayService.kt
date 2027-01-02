@@ -64,7 +64,9 @@ class MakhosOverlayService : AccessibilityService() {
     @Volatile private var announcedStart = false
 
     @Volatile private var autoRunning = false
-    private var pollInFlight = false
+    @Volatile private var pollInFlight = false
+    private var announcedCaptureFps = 0
+    private var warmupSummaryReady = false
     private var lastShotAtMs = 0L
 
     private var prevThumb: IntArray? = null
@@ -169,7 +171,7 @@ class MakhosOverlayService : AccessibilityService() {
     private val pixelFrame = PixelFrame()
     private val pendingPonder = java.util.concurrent.atomic.AtomicReference<Runnable?>(null)
     private val ponderScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var seenSeq = -1L
+    @Volatile private var seenSeq = -1L
     private var lastProcessAtMs = 0L
 
     private val pollRunnable = Runnable { pollOnce() }
@@ -223,6 +225,39 @@ class MakhosOverlayService : AccessibilityService() {
         FreedUciEngine.setPlayStyle(playStyle)
     }
 
+    private val framePublishedCallback: () -> Unit = {
+        if (autoRunning && isBettingMode() && !pollInFlight) {
+            mainHandler.post(pollRunnable)
+        }
+    }
+
+    private val captureStateListener: (Boolean) -> Unit = { running ->
+        onScreenCaptureStateChanged(running)
+    }
+
+    private fun onScreenCaptureStateChanged(running: Boolean) {
+        if (!autoRunning) return
+        if (running) {
+            ScreenCaptureService.onFramePublished = framePublishedCallback
+            seenSeq = -1L
+            if (isBettingMode()) {
+                stopSpeakingNow()
+                ensureOverlayAttached()
+                scheduleNextPoll(0L)
+                if (warmupSummaryReady && announcedCaptureFps != 45) {
+                    announcedCaptureFps = 45
+                    showToast("โหมดมหากษัตริย์ (45 FPS) • ${FreedUciEngine.getStatusSummary()}")
+                }
+            }
+        } else if (!ScreenCaptureService.isStarting && isBettingMode()) {
+            scheduleNextPoll(250L)
+            if (warmupSummaryReady && announcedCaptureFps == 0) {
+                announcedCaptureFps = 1
+                showToast("โหมดมหากษัตริย์ (1 FPS) • ${FreedUciEngine.getStatusSummary()}")
+            }
+        }
+    }
+
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
         when (key) {
             MainActivity.KEY_ASSISTANT_ENABLED, MainActivity.KEY_ACTIVE_GAME -> {
@@ -252,10 +287,21 @@ class MakhosOverlayService : AccessibilityService() {
                 if (isBettingMode()) {
                     stopSpeakingNow()
                     if (autoRunning) {
+                        ScreenCaptureService.onFramePublished = framePublishedCallback
+                        seenSeq = -1L
                         ensureOverlayAttached()
-                        scheduleNextPoll(22L)
+                        if (ScreenCaptureService.isRunning) {
+                            if (warmupSummaryReady && announcedCaptureFps != 45) {
+                                announcedCaptureFps = 45
+                                showToast("โหมดมหากษัตริย์ (45 FPS) • ${FreedUciEngine.getStatusSummary()}")
+                            }
+                            scheduleNextPoll(0L)
+                        } else {
+                            scheduleNextPoll(250L)
+                        }
                     }
                 } else {
+                    announcedCaptureFps = 0
                     clearOverlayArrow()
                     clearOverlayStatus()
                 }
@@ -296,6 +342,7 @@ class MakhosOverlayService : AccessibilityService() {
         showStatusPill = prefs.getBoolean(MainActivity.KEY_SHOW_STATUS_PILL, true)
         syncEnginePlayMode(currentPlayMode)
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+        ScreenCaptureService.addStateListener(captureStateListener)
         initTts()
         // Pre-warm Freed V3 off the main worker thread so frame analysis never stalls on cold start
         warmupExecutor.execute { FreedUciEngine.warmup() }
@@ -432,11 +479,12 @@ class MakhosOverlayService : AccessibilityService() {
     }
 
     private fun startAutoMode() {
-        if (!ScreenCaptureService.isRunning && Build.VERSION.SDK_INT < 30) {
+        val captureReadyOrStarting = ScreenCaptureService.isRunning || ScreenCaptureService.isStarting
+        if (!captureReadyOrStarting && Build.VERSION.SDK_INT < 30) {
             showToast("ต้องใช้ Android 11+")
             return
         }
-        if (!ScreenCaptureService.isRunning &&
+        if (!captureReadyOrStarting &&
             ((serviceInfo?.capabilities ?: 0) and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) == 0
         ) {
             showToast("เปิด canTakeScreenshot ใน config ก่อน")
@@ -444,12 +492,10 @@ class MakhosOverlayService : AccessibilityService() {
         }
         autoRunning = true
         announcedStart = isBettingMode()
+        announcedCaptureFps = 0
+        warmupSummaryReady = false
         syncEnginePlayMode(currentPlayMode)
-        ScreenCaptureService.onFramePublished = {
-            if (autoRunning && isBettingMode() && !pollInFlight) {
-                mainHandler.post(pollRunnable)
-            }
-        }
+        ScreenCaptureService.onFramePublished = framePublishedCallback
         if (isBettingMode()) {
             ensureOverlayAttached()
         }
@@ -466,30 +512,40 @@ class MakhosOverlayService : AccessibilityService() {
                 val ok = FreedUciEngine.warmup()
                 val summary = FreedUciEngine.getStatusSummary()
                 mainHandler.post {
-                    if (autoRunning) {
-                        val readyLabel = if (ok) {
-                            when {
-                                summary.contains("TB6") -> "TB6 READY"
-                                summary.contains("TB5") -> "TB5 READY"
-                                else -> "READY"
-                            }
-                        } else {
-                            "FALLBACK"
+                    if (!autoRunning) return@post
+                    warmupSummaryReady = true
+                    val readyLabel = if (ok) {
+                        when {
+                            summary.contains("TB6") -> "TB6 READY"
+                            summary.contains("TB5") -> "TB5 READY"
+                            else -> "READY"
                         }
-                        arrowOverlayView?.setStatusOnly(readyLabel, alert = !ok, pill = showStatusPill)
-                        pendingClearReadyPillRunnable?.let { mainHandler.removeCallbacks(it) }
-                        val clearTask = Runnable {
-                            arrowOverlayView?.clearStatusIfNoArrow()
-                        }
-                        pendingClearReadyPillRunnable = clearTask
-                        mainHandler.postDelayed(clearTask, 2000L)
+                    } else {
+                        "FALLBACK"
                     }
-                }
-                if (isBettingMode()) {
-                    val fpsTag = if (ScreenCaptureService.isRunning) "45 FPS" else "1 FPS"
-                    showToast("โหมดมหากษัตริย์ ($fpsTag) • $summary")
-                } else {
-                    showToast(summary)
+                    arrowOverlayView?.setStatusOnly(readyLabel, alert = !ok, pill = showStatusPill)
+                    pendingClearReadyPillRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val clearTask = Runnable {
+                        arrowOverlayView?.clearStatusIfNoArrow()
+                    }
+                    pendingClearReadyPillRunnable = clearTask
+                    mainHandler.postDelayed(clearTask, 2000L)
+
+                    if (isBettingMode()) {
+                        if (ScreenCaptureService.isRunning) {
+                            if (announcedCaptureFps != 45) {
+                                announcedCaptureFps = 45
+                                showToast("โหมดมหากษัตริย์ (45 FPS) • $summary")
+                            }
+                        } else if (!ScreenCaptureService.isStarting) {
+                            if (announcedCaptureFps == 0) {
+                                announcedCaptureFps = 1
+                                showToast("โหมดมหากษัตริย์ (1 FPS) • $summary")
+                            }
+                        }
+                    } else {
+                        showToast(summary)
+                    }
                 }
             }
         }
@@ -497,11 +553,13 @@ class MakhosOverlayService : AccessibilityService() {
             announcedStart = true
             speak(if (ttsThai) "เริ่มแล้ว" else "Started")
         }
-        scheduleNextPoll(if (isBettingMode() && ScreenCaptureService.isRunning) 22L else 250L)
+        scheduleNextPoll(if (isBettingMode() && ScreenCaptureService.isRunning) 0L else 250L)
     }
 
     private fun stopAutoMode() {
         autoRunning = false
+        announcedCaptureFps = 0
+        warmupSummaryReady = false
         ScreenCaptureService.onFramePublished = null
         boardGen.incrementAndGet()
         pendingPonder.set(null)
@@ -626,8 +684,16 @@ class MakhosOverlayService : AccessibilityService() {
     private fun scheduleNextPoll(minDelayMs: Long = 60L) {
         if (!autoRunning) return
         mainHandler.removeCallbacks(pollRunnable)
+        if (minDelayMs <= 0L && isBettingMode() && ScreenCaptureService.isRunning) {
+            mainHandler.post(pollRunnable)
+            return
+        }
         val elapsed = System.currentTimeMillis() - lastShotAtMs
-        val targetInterval = if (isBettingMode() && ScreenCaptureService.isRunning) 22L else 1010L
+        val targetInterval = when {
+            isBettingMode() && ScreenCaptureService.isRunning -> 22L
+            isBettingMode() && ScreenCaptureService.isStarting -> 25L
+            else -> 1010L
+        }
         val floorDelay = if (isBettingMode() && ScreenCaptureService.isRunning) min(minDelayMs, 4L) else minDelayMs
         val waitMs = max(floorDelay, targetInterval - elapsed)
         mainHandler.postDelayed(pollRunnable, waitMs)
@@ -651,7 +717,6 @@ class MakhosOverlayService : AccessibilityService() {
                     if (autoRunning && (seq != seenSeq || now - lastProcessAtMs >= 48L)) {
                         if (seq != seenSeq || pixelFrame.width <= 0 || pixelFrame.height <= 0) {
                             if (!ScreenCaptureService.copyLatestPixelsInto(pixelFrame)) {
-                                seenSeq = seq
                                 return@execute
                             }
                             seenSeq = seq
@@ -670,6 +735,13 @@ class MakhosOverlayService : AccessibilityService() {
                     }
                 }
             }
+            return
+        }
+
+        // Do not lock pollInFlight in a slow 1 FPS takeScreenshot while ScreenCaptureService is starting
+        if (isBettingMode() && ScreenCaptureService.isStarting) {
+            pollInFlight = false
+            scheduleNextPoll(25L)
             return
         }
 
@@ -4200,6 +4272,7 @@ class MakhosOverlayService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        ScreenCaptureService.removeStateListener(captureStateListener)
         ScreenCaptureService.onFramePublished = null
         try {
             if (::prefs.isInitialized) {
